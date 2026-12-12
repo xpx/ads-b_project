@@ -1,0 +1,43 @@
+[project]
+name = "adsb-golden-model"
+version = "0.1.0"
+description = "Bit-accurate Python fixed-point golden model and verification suite for a multi-vendor FPGA high-sensitivity ADS-B (more1090-class) receiver"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "sigmf>=1.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-xdist>=3.6",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["sim"]
+
+[tool.pytest.ini_options]
+testpaths = ["sim/tests"]
+pythonpath = ["."]
+markers = [
+    "unit: fast stage-level and arithmetic unit tests",
+    "directed: end-to-end directed system and open-risk validation tests",
+    "montecarlo: sensitivity curves, accuracy bounds, and 1.0s AWGN false-positive tests",
+    "more1090: optional comparison tests requiring external Rust more1090 binaries",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]

@@ -1,0 +1,44 @@
+# Generated RTL (populated by FuseSoC spinal_gen.py; never committed)
+rtl/generated/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Scala / Mill / SpinalHDL
+out/
+.mill/
+.bsp/
+.metals/
+.bloop/
+simWorkspace/
+
+# Simulation waveforms & generated datasets
+*.fst
+*.vcd
+*.ghw
+sim/datasets/
+
+# Vendor FPGA tool artifacts (Vivado / Quartus / Libero / FuseSoC)
+build/
+*.jou
+*.log
+*.str
+*.backup.log
+*.backup.jou
+.Xil/
+db/
+incremental_db/
+output_files/
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
