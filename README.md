@@ -27,6 +27,25 @@ uv run pytest -v -s -m montecarlo
 uv run python -m sim.golden_model.export --out-dir /tmp/adsb_hex
 ```
 
+## Quick Start (Step 2: SpinalHDL RTL Core & 3-Tier Verification)
+
+Requires JDK 21, Verilator (`>= 5.054`), and `cocotb >= 2.0` (installed via `uv sync`):
+
+```bash
+# Tier 1: SpinalSim micro-unit & smoke tests (Scala + Verilator)
+cd hw/spinal && ./millw --no-server adsb.test
+
+# Emit AdsbRxCore.v + deterministic .hex ROM tables into rtl/generated/
+cd hw/spinal && ./millw --no-server adsb.runMain adsb.core.AdsbRxCoreGen --out-dir ../../rtl/generated
+
+# Tier 2: cocotb 2.x + Verilator directed system tests (vs Python golden model)
+uv run pytest -v -s -m rtl sim/tests/rtl/test_rtl_directed.py
+
+# Tier 3: Non-tracing -O3 C++ Verilator harness (Monte Carlo, 1.0s AWGN & 20s Madrid SigMF)
+make -C sim/verilator_harness release
+uv run pytest -v -s -m rtl_montecarlo sim/tests/rtl/test_rtl_montecarlo_and_sigmf.py
+```
+
 ## Repository Structure
 
 ```text

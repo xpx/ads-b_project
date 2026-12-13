@@ -12,6 +12,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "cocotb>=2.0",
     "matplotlib>=3.11.2",
     "pytest>=8.0",
     "pytest-xdist>=3.6",
@@ -33,6 +34,8 @@ markers = [
     "directed: end-to-end directed system and open-risk validation tests",
     "montecarlo: sensitivity curves, accuracy bounds, and 1.0s AWGN false-positive tests",
     "more1090: optional comparison tests requiring external Rust more1090 binaries",
+    "rtl: Tier 2 cocotb + Verilator directed RTL system tests",
+    "rtl_montecarlo: Tier 3 C++ Verilator Monte Carlo, AWGN, and SigMF RTL verification",
 ]
 
 [tool.ruff]
