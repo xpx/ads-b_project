@@ -1,0 +1,51 @@
+CAPI=2:
+name: adsb:core:adsb_rx_core:0.1.0
+description: Vendor-agnostic SpinalHDL ADS-B receiver core (Stages 0-6a + optional AXI4-Lite CSR)
+
+filesets:
+  gen_dep:
+    depend:
+      - adsb:generators:spinal_gen:0.1.0
+
+  lint_waivers:
+    files:
+      - verilator_lint.vlt: {file_type: vlt}
+
+generate:
+  adsb_core_rtl:
+    generator: adsb_spinal_gen
+    parameters:
+      ring_depth: 16384
+      with_csr: true
+      build_id: "41445342"
+      trig_fifo_depth: 64
+      icao_cache_sets: 512
+      frame_fifo_depth: 32
+      rom_dir: "."
+
+targets:
+  default: &default
+    description: Reusable AdsbRxCore RTL + deterministic .hex ROMs for all FPGA board targets
+    filesets:
+      - gen_dep
+      - "tool_verilator ? (lint_waivers)"
+    generate:
+      - adsb_core_rtl
+    toplevel: AdsbRxCore
+
+  lint:
+    <<: *default
+    description: Strict Verilator lint-only verification on AdsbRxCore and ROM blackboxes
+    default_tool: verilator
+    tools:
+      verilator:
+        mode: lint-only
+        verilator_options:
+          - -Wall
+          - --Werror-WIDTH
+          - --Werror-LATCH
+          - --Werror-UNDRIVEN
+          - --Werror-UNUSEDSIGNAL
+          - --Werror-IMPLICIT
+          - --Werror-PINMISSING
+          - --Werror-MULTIDRIVEN

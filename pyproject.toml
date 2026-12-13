@@ -13,9 +13,12 @@ dependencies = [
 [dependency-groups]
 dev = [
     "cocotb>=2.0",
+    "edalize>=0.6",
+    "fusesoc>=2.4",
     "matplotlib>=3.11.2",
     "pytest>=8.0",
     "pytest-xdist>=3.6",
+    "pyyaml>=6.0",
     "ruff>=0.8",
 ]
 

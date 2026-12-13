@@ -5,12 +5,12 @@ import spinal.core._
 
 /** Compile-time selectable Stage 5 CRC-24 error corrector trait (doc/fpga_architecture.md §2).
   *
-  * Fixed 2-cycle pipelined lookup (1 cycle BRAM array + 1 cycle reset-free DO_REG):
+  * Fixed 5-cycle pipelined lookup (1 cyc hash+addr reg + 1 cyc BRAM + 1 cyc DO_REG + 1 cyc tag-match + 1 cyc slot-mux):
   * - `inValid` + `syndrome` (24-bit) presented on cycle 0.
-  * - `outValid`, `hit`, `pos1` (0..111), `pos2` (0..111 or 127=EMPTY_POS for 1-bit) returned on cycle 2.
+  * - `hit`, `pos1` (0..111), `pos2` (0..111 or 127=EMPTY_POS for 1-bit) returned on cycle 5.
   */
 trait CrcCorrector extends Component {
-  val lookupLatency: Int = 2
+  val lookupLatency: Int = 5
 
   val io = new Bundle {
     val inValid  = in Bool ()
@@ -56,26 +56,33 @@ class Cuckoo2SlotCorrector(val cfg: AdsbRxConfig) extends CrcCorrector {
   val (addr1, tag1) = hash1(io.syndrome)
   val synNonZero    = io.syndrome.orR
 
+  // Cycle 1: Register hash outputs directly in front of the 12x DP16KD address pins
+  val enReg = RegNext(io.inValid, init = False)
+  val meta = new ClockingArea(bootCd) {
+    val a0D1 = RegNext(addr0, init = U(0, 11 bits))
+    val a1D1 = RegNext(addr1, init = U(0, 11 bits))
+    val t0D1 = RegNext(tag0, init = B(0, 13 bits))
+    val t0D2 = RegNext(t0D1, init = B(0, 13 bits))
+    val t0D3 = RegNext(t0D2, init = B(0, 13 bits))
+    val t1D1 = RegNext(tag1, init = B(0, 13 bits))
+    val t1D2 = RegNext(t1D1, init = B(0, 13 bits))
+    val t1D3 = RegNext(t1D2, init = B(0, 13 bits))
+    val nzD1 = RegNext(synNonZero, init = False)
+    val nzD2 = RegNext(nzD1, init = False)
+    val nzD3 = RegNext(nzD2, init = False)
+  }
+
   val rom0 = new CuckooRomBankBlackBox(initFile = cfg.romPath("cuckoo_t0.hex"))
   val rom1 = new CuckooRomBankBlackBox(initFile = cfg.romPath("cuckoo_t1.hex"))
 
-  rom0.io.en   := io.inValid
-  rom0.io.addr := addr0
-  rom1.io.en   := io.inValid
-  rom1.io.addr := addr1
+  rom0.io.en   := enReg
+  rom0.io.addr := meta.a0D1
+  rom1.io.en   := enReg
+  rom1.io.addr := meta.a1D1
 
-  // Cycle 2: Hard reset-free DO_REG output register on both 54-bit ROM banks
+  // Cycle 3: Hard reset-free DO_REG output register on both 54-bit ROM banks
   val word0 = RegNext(rom0.io.dout)
   val word1 = RegNext(rom1.io.dout)
-
-  val meta = new ClockingArea(bootCd) {
-    val t0D1 = RegNext(tag0, init = B(0, 13 bits))
-    val t0D2 = RegNext(t0D1, init = B(0, 13 bits))
-    val t1D1 = RegNext(tag1, init = B(0, 13 bits))
-    val t1D2 = RegNext(t1D1, init = B(0, 13 bits))
-    val nzD1 = RegNext(synNonZero, init = False)
-    val nzD2 = RegNext(nzD1, init = False)
-  }
 
   def checkSlot(slot27: Bits, expTag: Bits): (Bool, UInt, UInt) = {
     val sTag = slot27(26 downto 14)
@@ -85,12 +92,41 @@ class Cuckoo2SlotCorrector(val cfg: AdsbRxConfig) extends CrcCorrector {
     (m, sP1, sP2)
   }
 
-  val (m00, p1_00, p2_00) = checkSlot(word0(26 downto 0), meta.t0D2)
-  val (m01, p1_01, p2_01) = checkSlot(word0(53 downto 27), meta.t0D2)
-  val (m10, p1_10, p2_10) = checkSlot(word1(26 downto 0), meta.t1D2)
-  val (m11, p1_11, p2_11) = checkSlot(word1(53 downto 27), meta.t1D2)
+  val (m00, p1_00, p2_00) = checkSlot(word0(26 downto 0), meta.t0D3)
+  val (m01, p1_01, p2_01) = checkSlot(word0(53 downto 27), meta.t0D3)
+  val (m10, p1_10, p2_10) = checkSlot(word1(26 downto 0), meta.t1D3)
+  val (m11, p1_11, p2_11) = checkSlot(word1(53 downto 27), meta.t1D3)
 
-  io.hit := meta.nzD2 && (m00 || m01 || m10 || m11)
-  io.pos1 := Mux(m00, p1_00, Mux(m01, p1_01, Mux(m10, p1_10, p1_11)))
-  io.pos2 := Mux(m00, p2_00, Mux(m01, p2_01, Mux(m10, p2_10, p2_11)))
+  // Cycle 4: Register per-slot tag-match flags & position fields (splits 20b tag cmp from 4-way MUX!)
+  val matchReg = new ClockingArea(bootCd) {
+    val nzD4   = RegNext(meta.nzD3, init = False)
+    val m00R   = RegNext(m00, init = False)
+    val m01R   = RegNext(m01, init = False)
+    val m10R   = RegNext(m10, init = False)
+    val m11R   = RegNext(m11, init = False)
+    val p1_00R = RegNext(p1_00, init = U(RomGenerator.EmptyPos, 7 bits))
+    val p1_01R = RegNext(p1_01, init = U(RomGenerator.EmptyPos, 7 bits))
+    val p1_10R = RegNext(p1_10, init = U(RomGenerator.EmptyPos, 7 bits))
+    val p1_11R = RegNext(p1_11, init = U(RomGenerator.EmptyPos, 7 bits))
+    val p2_00R = RegNext(p2_00, init = U(RomGenerator.EmptyPos, 7 bits))
+    val p2_01R = RegNext(p2_01, init = U(RomGenerator.EmptyPos, 7 bits))
+    val p2_10R = RegNext(p2_10, init = U(RomGenerator.EmptyPos, 7 bits))
+    val p2_11R = RegNext(p2_11, init = U(RomGenerator.EmptyPos, 7 bits))
+  }
+
+  // Cycle 5: Pure 4-way slot MUX on registered match flags (~3.5 ns)
+  val outReg = new ClockingArea(bootCd) {
+    val hit  = RegNext(matchReg.nzD4 && (matchReg.m00R || matchReg.m01R || matchReg.m10R || matchReg.m11R), init = False)
+    val pos1 = RegNext(
+      Mux(matchReg.m00R, matchReg.p1_00R, Mux(matchReg.m01R, matchReg.p1_01R, Mux(matchReg.m10R, matchReg.p1_10R, matchReg.p1_11R))),
+      init = U(RomGenerator.EmptyPos, 7 bits),
+    )
+    val pos2 = RegNext(
+      Mux(matchReg.m00R, matchReg.p2_00R, Mux(matchReg.m01R, matchReg.p2_01R, Mux(matchReg.m10R, matchReg.p2_10R, matchReg.p2_11R))),
+      init = U(RomGenerator.EmptyPos, 7 bits),
+    )
+  }
+  io.hit  := outReg.hit
+  io.pos1 := outReg.pos1
+  io.pos2 := outReg.pos2
 }

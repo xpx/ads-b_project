@@ -1,0 +1,16 @@
+.git/
+.venv/
+build/
+rtl/generated/
+hw/spinal/out/
+hw/spinal/.mill/
+sim/datasets/
+sim/verilator_harness/build/
+tmp/
+**/__pycache__/
+*.pyc
+*.fst
+*.vcd
+*.ghw
+.pytest_cache/
+.ruff_cache/

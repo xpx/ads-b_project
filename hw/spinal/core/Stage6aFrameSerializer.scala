@@ -53,8 +53,10 @@ class Stage6aFrameSerializer(val cfg: AdsbRxConfig) extends Component {
     val beats = Vec(RegInit(B(0, 32 bits)), 8)
   }
 
-  val fifoCount = (wrPtr - rdPtr).resize(ptrW + 1 bits)
-  val freeWords = U(fifoWords, ptrW + 1 bits) - fifoCount
+  val fifoCount  = (wrPtr - rdPtr).resize(ptrW + 1 bits)
+  val freeWords  = U(fifoWords, ptrW + 1 bits) - fifoCount
+  // Pre-register room check (fifoWords >= 64, Stage 5 frames arrive thousands of cycles apart -> 0 hazard)
+  val hasRoomReg = RegNext(freeWords >= U(8, ptrW + 1 bits), init = True)
 
   // Pack incoming candidate into exact 8-beat layout
   val c       = io.candIn.payload
@@ -67,7 +69,7 @@ class Stage6aFrameSerializer(val cfg: AdsbRxConfig) extends Component {
     pushBeat   := 0
   } otherwise {
     when(io.candIn.valid) {
-      when(!pushActive && (freeWords >= U(8, ptrW + 1 bits))) {
+      when(!pushActive && hasRoomReg) {
         pushBoot.beats(0) := c.payload112(111 downto 80)
         pushBoot.beats(1) := c.payload112(79 downto 48)
         pushBoot.beats(2) := c.payload112(47 downto 16)
@@ -96,9 +98,22 @@ class Stage6aFrameSerializer(val cfg: AdsbRxConfig) extends Component {
     }
   }
 
-  fifoMem.io.wrEn   := pushActive && !io.softReset
-  fifoMem.io.wrAddr := wrPtr(ptrW - 1 downto 0)
-  fifoMem.io.wrData := (pushBeat === U(7, 3 bits)) ## pushBoot.beats(pushBeat)
+  // Direct registered write port -> DP16KD.DIA/DIB (cuts 8.12 ns fifoMem.DIB11 to ~3 ns!)
+  val fifoWrEnR   = RegNext(pushActive && !io.softReset, init = False)
+  val wrPtrCommit = RegInit(U(0, ptrW + 1 bits))
+  when(io.softReset) {
+    wrPtrCommit := 0
+  } otherwise {
+    wrPtrCommit := wrPtr
+  }
+  val fifoWrBoot = new ClockingArea(bootCd) {
+    val wrAddr = RegNext(wrPtr(ptrW - 1 downto 0), init = U(0, ptrW bits))
+    val wrData = RegNext((pushBeat === U(7, 3 bits)) ## pushBoot.beats(pushBeat), init = B(0, 33 bits))
+  }
+
+  fifoMem.io.wrEn   := fifoWrEnR
+  fifoMem.io.wrAddr := fifoWrBoot.wrAddr
+  fifoMem.io.wrData := fifoWrBoot.wrData
 
   // =========================================================================
   // Read Side: 2-cycle SdpBram -> 4-entry FWFT skid FIFO for full-rate AXI4-Stream
@@ -115,7 +130,7 @@ class Stage6aFrameSerializer(val cfg: AdsbRxConfig) extends Component {
 
   val skidCount   = (skidWrPtr - skidRdPtr).resize(3 bits)
   val inFlight    = rdPipe1.asUInt.resize(3 bits) + rdPipe2.asUInt.resize(3 bits)
-  val fifoEmpty   = wrPtr === rdPtr
+  val fifoEmpty   = wrPtrCommit === rdPtr
   val canIssueRd  = !fifoEmpty && ((skidCount + inFlight) < U(skidDepth, 3 bits)) && !io.softReset
 
   fifoMem.io.rdEn   := canIssueRd

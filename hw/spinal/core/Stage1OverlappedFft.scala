@@ -32,7 +32,10 @@ class SdfBf2Stage(
   val cntReg     = RegInit(U(0, 7 bits))
   val drainCnt   = RegInit(U(0, log2Up(delay + 1) bits))
   val drainAct   = RegInit(False)
-  val outValPipe = RegInit(U(0, delay + 1 bits))
+  val useRetimed    = (delay >= 2)
+  val useRetimedBf1 = (delay == 1) && scaleDiv2
+  val pipeDepth     = if (useRetimed || useRetimedBf1) delay + 2 else delay + 1
+  val outValPipe    = RegInit(U(0, pipeDepth bits))
 
   val stepEn = io.inValid || drainAct
 
@@ -42,7 +45,7 @@ class SdfBf2Stage(
     drainAct   := False
     outValPipe := 0
   } otherwise {
-    outValPipe := (outValPipe(delay - 1 downto 0) ## io.inValid).asUInt
+    outValPipe := (outValPipe(pipeDepth - 2 downto 0) ## io.inValid).asUInt
     when(io.inValid) {
       cntReg   := cntReg + 1
       drainAct := True
@@ -61,80 +64,189 @@ class SdfBf2Stage(
   val isButterfly = cntReg(stageBit)
   val applyNegJ   = Bool(negJQuarter) && (if (stageBit < 6) cntReg(stageBit + 1) else False)
 
-  // Reset-free shift-register / distributed-RAM delay line of exact depth `delay`
-  val srIn  = ComplexSInt(18)
+  // Butterfly arithmetic (exact match to sdf_fft_128_scalar; avoids -in.re negation carry chain)
   val srOut = ComplexSInt(18)
-
-  if (delay == 1) {
-    val r = Reg(ComplexSInt(18))
-    when(stepEn) { r := srIn }
-    srOut := r
-  } else if (delay <= 16) {
-    val chain = Vec(Reg(ComplexSInt(18)), delay)
-    when(stepEn) {
-      chain(0) := srIn
-      for (i <- 1 until delay) chain(i) := chain(i - 1)
-    }
-    srOut := chain(delay - 1)
-  } else {
-    // delay == 32 or 64: circular distributed RAM (0 BRAM, 0 reset)
-    val addrW = log2Up(delay)
-    val ptrArea = new ClockingArea(bootCd) {
-      val ptr = RegInit(U(0, addrW bits))
-      when(stepEn) { ptr := ptr + 1 }
-    }
-    val rdAddr = (ptrArea.ptr + 1).resize(addrW bits)
-    val mem    = Mem(Bits(36 bits), delay)
-    mem.addAttribute("ram_style", "distributed")
-    mem.addAttribute("ramstyle", "MLAB")
-    mem.write(
-      address = ptrArea.ptr,
-      data = srIn.re.asBits ## srIn.im.asBits,
-      enable = stepEn,
-    )
-    val rdBits = mem.readSync(
-      address = rdAddr,
-      enable = stepEn,
-      readUnderWrite = dontCare,
-    )
-    srOut.re := rdBits(35 downto 18).asSInt
-    srOut.im := rdBits(17 downto 0).asSInt
-  }
-
-  // Butterfly arithmetic (exact match to sdf_fft_128_scalar)
-  val br = Mux(applyNegJ, io.inData.im, io.inData.re)
-  val bi = Mux(applyNegJ, -io.inData.re, io.inData.im)
+  val br    = Mux(applyNegJ, io.inData.im, io.inData.re)
 
   val sumReRaw = srOut.re.resize(19 bits) + br.resize(19 bits)
-  val sumImRaw = srOut.im.resize(19 bits) + bi.resize(19 bits)
   val difReRaw = srOut.re.resize(19 bits) - br.resize(19 bits)
-  val difImRaw = srOut.im.resize(19 bits) - bi.resize(19 bits)
+  val sumImRaw = Mux(
+    applyNegJ,
+    srOut.im.resize(19 bits) - io.inData.re.resize(19 bits),
+    srOut.im.resize(19 bits) + io.inData.im.resize(19 bits),
+  )
+  val difImRaw = Mux(
+    applyNegJ,
+    srOut.im.resize(19 bits) + io.inData.re.resize(19 bits),
+    srOut.im.resize(19 bits) - io.inData.im.resize(19 bits),
+  )
 
   def postScale(v: SInt): SInt =
-    if (scaleDiv2) FixedPointOps.satSigned(FixedPointOps.roundConvergentShift(v, 1), 18)
-    else FixedPointOps.satSigned(v, 18)
+    if (scaleDiv2) {
+      // Exact 1-bit convergent half-to-even in 18 bits: compute isMin on v in PARALLEL with r18 carry (cuts 4 LUTs!)
+      val inc   = (v(0) && v(1)).asUInt.resize(18 bits).intoSInt
+      val r18   = v(18 downto 1) + inc
+      // r18 == -131072 iff v(18)==1 and v(17:1)==0 (in which case v(1)==0 => inc==0)
+      val isMin = v(18) && !v(17 downto 1).orR
+      (r18(17 downto 1) ## (r18(0) || isMin)).asSInt
+    } else {
+      FixedPointOps.satSigned(v, 18)
+    }
 
-  val bfSum = ComplexSInt(18)
-  bfSum.re := postScale(sumReRaw)
-  bfSum.im := postScale(sumImRaw)
-
-  val bfDif = ComplexSInt(18)
-  bfDif.re := postScale(difReRaw)
-  bfDif.im := postScale(difImRaw)
-
-  when(isButterfly) {
-    srIn := bfDif
-  } otherwise {
-    srIn := io.inData
-  }
-
-  // Strictly reset-free output datapath register
   val outDataReg = Reg(ComplexSInt(18))
-  when(stepEn) {
-    outDataReg := Mux(isButterfly, bfSum, srOut)
+
+  if (useRetimed) {
+    // Retimed 1 + (delay - 1) split: Cycle 0 = add/sub reg, Cycle 1 = round/sat into (delay-1) SR.
+    // Preserves exact loop delay = delay and splits 2 serial 19b carries across 2 cycles!
+    val difRawReR = Reg(SInt(19 bits))
+    val difRawImR = Reg(SInt(19 bits))
+    val difPassR  = Reg(ComplexSInt(18))
+    val difIsBfR  = Reg(Bool())
+    val sumRawReR = Reg(SInt(19 bits))
+    val sumRawImR = Reg(SInt(19 bits))
+    val outPassR  = Reg(ComplexSInt(18))
+    val outIsBfR  = Reg(Bool())
+
+    when(stepEn) {
+      difRawReR := difReRaw
+      difRawImR := difImRaw
+      difPassR  := io.inData
+      difIsBfR  := isButterfly
+
+      sumRawReR := sumReRaw
+      sumRawImR := sumImRaw
+      outPassR  := srOut
+      outIsBfR  := isButterfly
+    }
+
+    val srStageIn = ComplexSInt(18)
+    srStageIn.re := Mux(difIsBfR, postScale(difRawReR), difPassR.re)
+    srStageIn.im := Mux(difIsBfR, postScale(difRawImR), difPassR.im)
+
+    val remDelay = delay - 1
+    if (remDelay == 1) {
+      val r = Reg(ComplexSInt(18))
+      when(stepEn) { r := srStageIn }
+      srOut := r
+    } else if (remDelay <= 16) {
+      val chain = Vec(Reg(ComplexSInt(18)), remDelay)
+      when(stepEn) {
+        chain(0) := srStageIn
+        for (i <- 1 until remDelay) chain(i) := chain(i - 1)
+      }
+      srOut := chain(remDelay - 1)
+    } else {
+      // delay == 32/64 -> remDelay == delay-1 in circular distributed RAM via parallel rdPtr (0 adder before LUTRAM!)
+      val addrW = log2Up(delay)
+      val ptrArea = new ClockingArea(bootCd) {
+        val ptr   = RegInit(U(0, addrW bits))
+        val rdPtr = RegInit(U(2, addrW bits))
+        when(stepEn) {
+          ptr   := ptr + 1
+          rdPtr := rdPtr + 1
+        }
+      }
+      val mem = Mem(Bits(36 bits), delay)
+      mem.addAttribute("ram_style", "distributed")
+      mem.addAttribute("ramstyle", "MLAB")
+      mem.write(
+        address = ptrArea.ptr,
+        data = srStageIn.re.asBits ## srStageIn.im.asBits,
+        enable = stepEn,
+      )
+      val rdBits = mem.readSync(
+        address = ptrArea.rdPtr,
+        enable = stepEn,
+        readUnderWrite = dontCare,
+      )
+      srOut.re := rdBits(35 downto 18).asSInt
+      srOut.im := rdBits(17 downto 0).asSInt
+    }
+
+    // Output stage (unconditional 1-cycle register so last drained sample emerges cleanly)
+    outDataReg.re := Mux(outIsBfR, postScale(sumRawReR), outPassR.re)
+    outDataReg.im := Mux(outIsBfR, postScale(sumRawImR), outPassR.im)
+  } else if (useRetimedBf1) {
+    // Retimed delay==1 (bf1): store raw 19-bit dif in difR and run postScale in trailing stage (1 carry/cycle!)
+    val rPass    = Reg(ComplexSInt(18))
+    val difRawRe = Reg(SInt(19 bits))
+    val difRawIm = Reg(SInt(19 bits))
+    val outRawRe = Reg(SInt(19 bits))
+    val outRawIm = Reg(SInt(19 bits))
+
+    srOut := rPass
+    when(stepEn) {
+      when(isButterfly) {
+        outRawRe := sumReRaw
+        outRawIm := sumImRaw
+        difRawRe := difReRaw
+        difRawIm := difImRaw
+      } otherwise {
+        rPass    := io.inData
+        outRawRe := difRawRe
+        outRawIm := difRawIm
+      }
+    }
+    outDataReg.re := postScale(outRawRe)
+    outDataReg.im := postScale(outRawIm)
+  } else {
+    // Non-retimed path (delay == 1 or scaleDiv2 == false where postScale has 0 carries)
+    val srIn = ComplexSInt(18)
+    if (delay == 1) {
+      val r = Reg(ComplexSInt(18))
+      when(stepEn) { r := srIn }
+      srOut := r
+    } else if (delay <= 16) {
+      val chain = Vec(Reg(ComplexSInt(18)), delay)
+      when(stepEn) {
+        chain(0) := srIn
+        for (i <- 1 until delay) chain(i) := chain(i - 1)
+      }
+      srOut := chain(delay - 1)
+    } else {
+      val addrW = log2Up(delay)
+      val ptrArea = new ClockingArea(bootCd) {
+        val ptr = RegInit(U(0, addrW bits))
+        when(stepEn) { ptr := ptr + 1 }
+      }
+      val rdAddr = (ptrArea.ptr + 1).resize(addrW bits)
+      val mem    = Mem(Bits(36 bits), delay)
+      mem.addAttribute("ram_style", "distributed")
+      mem.addAttribute("ramstyle", "MLAB")
+      mem.write(
+        address = ptrArea.ptr,
+        data = srIn.re.asBits ## srIn.im.asBits,
+        enable = stepEn,
+      )
+      val rdBits = mem.readSync(
+        address = rdAddr,
+        enable = stepEn,
+        readUnderWrite = dontCare,
+      )
+      srOut.re := rdBits(35 downto 18).asSInt
+      srOut.im := rdBits(17 downto 0).asSInt
+    }
+
+    val bfSum = ComplexSInt(18)
+    bfSum.re := postScale(sumReRaw)
+    bfSum.im := postScale(sumImRaw)
+
+    val bfDif = ComplexSInt(18)
+    bfDif.re := postScale(difReRaw)
+    bfDif.im := postScale(difImRaw)
+
+    when(isButterfly) {
+      srIn := bfDif
+    } otherwise {
+      srIn := io.inData
+    }
+
+    when(stepEn) {
+      outDataReg := Mux(isButterfly, bfSum, srOut)
+    }
   }
 
-  io.outValid := outValPipe(delay)
+  io.outValid := outValPipe(pipeDepth - 1)
   io.outData  := outDataReg
 }
 
@@ -178,10 +290,10 @@ class Stage1SdfFft128 extends Component {
     cmul.io.b.re := twR
     cmul.io.b.im := twI
 
-    // Latency = 1 (ROM) + 4 (ComplexMul18) = 5 cycles
-    val vPipe = RegInit(U(0, 5 bits))
-    when(io.softReset) { vPipe := 0 } otherwise { vPipe := (vPipe(3 downto 0) ## validIn).asUInt }
-    (vPipe(4), cmul.io.res)
+    // Latency = 1 (ROM) + 5 (ComplexMul18) = 6 cycles
+    val vPipe = RegInit(U(0, 6 bits))
+    when(io.softReset) { vPipe := 0 } otherwise { vPipe := (vPipe(4 downto 0) ## validIn).asUInt }
+    (vPipe(5), cmul.io.res)
   }
 
   // Pair 0 (N = 128): BF2I(64, no /2) -> BF2II(32, -j, /2) -> W_128
@@ -233,36 +345,47 @@ class Stage1SdfFft128 extends Component {
   csdRe.io.x := bf2.io.outData.re
   csdIm.io.x := bf2.io.outData.im
 
-  val w8DataD2 = RegNext(RegNext(bf2.io.outData))
-  val w8KD2    = new ClockingArea(bootCd) { val k = RegNext(RegNext(w8Cnt, init = U(0, 3 bits)), init = U(0, 3 bits)) }.k
+  val w8DataD4 = RegNext(RegNext(RegNext(RegNext(bf2.io.outData))))
+  val w8DataD5 = RegNext(w8DataD4)
+  val w8KD5    = new ClockingArea(bootCd) {
+    val k1 = RegNext(w8Cnt, init = U(0, 3 bits))
+    val k2 = RegNext(k1, init = U(0, 3 bits))
+    val k3 = RegNext(k2, init = U(0, 3 bits))
+    val k4 = RegNext(k3, init = U(0, 3 bits))
+    val k5 = RegNext(k4, init = U(0, 3 bits))
+  }.k5
+
+  // 2-stage W_8 add/sub -> satSigned+mux (cuts 11.08 ns Pass 10 Path 0 in half!)
+  val rs      = csdRe.io.res.resize(19 bits)
+  val imS     = csdIm.io.res.resize(19 bits)
+  val w8SumD5 = RegNext(rs + imS)
+  val w8DifD5 = RegNext(imS - rs)
 
   val w8Out = Reg(ComplexSInt(18))
-  val rs    = csdRe.io.res.resize(19 bits)
-  val imS   = csdIm.io.res.resize(19 bits)
-  switch(w8KD2) {
+  switch(w8KD5) {
     is(U(3, 3 bits)) {
-      w8Out.re := w8DataD2.im
-      w8Out.im := -w8DataD2.re
+      w8Out.re := w8DataD5.im
+      w8Out.im := -w8DataD5.re
     }
     is(U(5, 3 bits)) {
-      w8Out.re := FixedPointOps.satSigned(rs + imS, 18)
-      w8Out.im := FixedPointOps.satSigned(imS - rs, 18)
+      w8Out.re := FixedPointOps.satSigned(w8SumD5, 18)
+      w8Out.im := FixedPointOps.satSigned(w8DifD5, 18)
     }
     is(U(7, 3 bits)) {
-      w8Out.re := FixedPointOps.satSigned(imS - rs, 18)
-      w8Out.im := FixedPointOps.satSigned(-rs - imS, 18)
+      w8Out.re := FixedPointOps.satSigned(w8DifD5, 18)
+      w8Out.im := FixedPointOps.satSigned(-w8SumD5, 18)
     }
     default {
-      w8Out := w8DataD2
+      w8Out := w8DataD5
     }
   }
-  val vW8Pipe = RegInit(U(0, 3 bits))
-  when(io.softReset) { vW8Pipe := 0 } otherwise { vW8Pipe := (vW8Pipe(1 downto 0) ## bf2.io.outValid).asUInt }
+  val vW8Pipe = RegInit(U(0, 6 bits))
+  when(io.softReset) { vW8Pipe := 0 } otherwise { vW8Pipe := (vW8Pipe(4 downto 0) ## bf2.io.outValid).asUInt }
 
   // Trailing Radix-2 (N = 2): BF2(1, /2)
   val bf1 = new SdfBf2Stage(1, scaleDiv2 = true, negJQuarter = false)
   bf1.io.softReset := io.softReset
-  bf1.io.inValid   := vW8Pipe(2)
+  bf1.io.inValid   := vW8Pipe(5)
   bf1.io.inData    := w8Out
 
   io.outValid := bf1.io.outValid
@@ -300,6 +423,7 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
   val hopBusy     = RegInit(False)
   val rdActive    = RegInit(False)
   val hopIdx      = RegInit(U(0, 41 bits)) // hop counter (winStart = (hopIdx - 7) << 7 -> 48b)
+  val hopGe8R     = RegInit(False)         // 1-bit FF for hopIdx >= 8 (eliminates 41-bit comparator on combBoot.rdP!)
   val hopStartPl  = RegInit(False)
   val wrHopDone   = Bool()
 
@@ -327,7 +451,11 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
     hopBusy  := False
     rdActive := False
     hopIdx   := 0
+    hopGe8R  := False
   } otherwise {
+    when(hopIdx(3)) {
+      hopGe8R := True
+    }
     when(wrHopDone) {
       hopBusy := False
     }
@@ -336,18 +464,20 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
         wrIdx               := 0
         wrBank              := !wrBank
         ppBoot.rdBank       := wrBank
-        ppBoot.rdP          := 0
-        ppBoot.rdN          := 0
         ppBoot.curWrBankIdx := hopIdx(2 downto 0)
         hopIdx              := hopIdx + 1
         hopBusy             := True
-        rdActive            := True
         hopStartPl          := True
       } otherwise {
         wrIdx := wrIdx + 1
       }
     }
-    when(rdActive) {
+    // Start ping-pong read 1 cycle later on registered hopStartPl (cuts io.inIq.fire off rdN/rdP/rdAddr!)
+    when(hopStartPl) {
+      ppBoot.rdP := 0
+      ppBoot.rdN := 0
+      rdActive   := True
+    } elsewhen (rdActive) {
       when(ppBoot.rdN === U(127, 7 bits)) {
         ppBoot.rdN := 0
         when(ppBoot.rdP === U(13, 4 bits)) {
@@ -371,10 +501,10 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
     ppValD1 := rdActive; ppValD2 := ppValD1
   }
   val ppMeta = new ClockingArea(bootCd) {
-    val pD1 = RegNext(ppBoot.rdP, init = U(0, 4 bits))
-    val pD2 = RegNext(pD1, init = U(0, 4 bits))
-    val nD1 = RegNext(ppBoot.rdN, init = U(0, 7 bits))
-    val nD2 = RegNext(nD1, init = U(0, 7 bits))
+    val pD1     = RegNext(ppBoot.rdP, init = U(0, 4 bits))
+    val pD2     = RegNext(pD1, init = U(0, 4 bits))
+    val nZeroD1 = RegNext(ppBoot.rdN === 0, init = False)
+    val nZeroD2 = RegNext(nZeroD1, init = False)
   }
   val ppIq = ComplexSInt(16)
   ppIq.re := pingPongMem.io.rdData(31 downto 16).asSInt
@@ -391,66 +521,87 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
   )
 
   val ptBoot = new ClockingArea(bootCd) {
-    val phiReg = RegInit(U(0, 11 bits))
+    val phiReg   = RegInit(U(0, 11 bits))
+    val curPhiD3 = RegInit(U(0, 11 bits))
   }
-  val curPhi = Mux(ppMeta.nD2 === 0, U(0, 11 bits), ptBoot.phiReg)
+  val curPhi = Mux(ppMeta.nZeroD2, U(0, 11 bits), ptBoot.phiReg)
   when(ppValD2) {
     val sum = curPhi.resize(12 bits) + ppMeta.pD2.resize(12 bits)
     ptBoot.phiReg := Mux(sum >= U(1792, 12 bits), (sum - U(1792, 12 bits)).resize(11 bits), sum.resize(11 bits))
   }
+  ptBoot.curPhiD3 := curPhi
 
-  // Quadrant & remainder mod 448 (3 small comparators, 0 dividers)
+  // Quadrant & remainder mod 448 on registered curPhiD3 (cuts 8.62 ns path!)
   val ptQuad = UInt(2 bits)
   val ptRem  = UInt(9 bits)
-  when(curPhi < U(448, 11 bits)) {
-    ptQuad := U(0, 2 bits); ptRem := curPhi(8 downto 0)
-  } elsewhen (curPhi < U(896, 11 bits)) {
-    ptQuad := U(1, 2 bits); ptRem := (curPhi - U(448, 11 bits)).resize(9 bits)
-  } elsewhen (curPhi < U(1344, 11 bits)) {
-    ptQuad := U(2, 2 bits); ptRem := (curPhi - U(896, 11 bits)).resize(9 bits)
+  when(ptBoot.curPhiD3 < U(448, 11 bits)) {
+    ptQuad := U(0, 2 bits); ptRem := ptBoot.curPhiD3(8 downto 0)
+  } elsewhen (ptBoot.curPhiD3 < U(896, 11 bits)) {
+    ptQuad := U(1, 2 bits); ptRem := (ptBoot.curPhiD3 - U(448, 11 bits)).resize(9 bits)
+  } elsewhen (ptBoot.curPhiD3 < U(1344, 11 bits)) {
+    ptQuad := U(2, 2 bits); ptRem := (ptBoot.curPhiD3 - U(896, 11 bits)).resize(9 bits)
   } otherwise {
-    ptQuad := U(3, 2 bits); ptRem := (curPhi - U(1344, 11 bits)).resize(9 bits)
+    ptQuad := U(3, 2 bits); ptRem := (ptBoot.curPhiD3 - U(1344, 11 bits)).resize(9 bits)
   }
 
-  preRom.io.en_a   := ppValD2
-  preRom.io.addr_a := ptRem
-  preRom.io.en_b   := ppValD2
-  preRom.io.addr_b := (U(448, 9 bits) - ptRem)
+  // Pipeline pre-twiddle quadrant/rem & direct-registered ROM addresses
+  val ptValD3 = RegInit(False)
+  val ptValD4 = RegInit(False)
+  val ptValD5 = RegInit(False)
+  when(io.softReset) {
+    ptValD3 := False; ptValD4 := False; ptValD5 := False
+  } otherwise {
+    ptValD3 := ppValD2; ptValD4 := ptValD3; ptValD5 := ptValD4
+  }
+  val ptAddrBoot = new ClockingArea(bootCd) {
+    val remD4   = RegNext(ptRem, init = U(0, 9 bits))
+    val quadD4  = RegNext(ptQuad, init = U(0, 2 bits))
+    val addrAD5 = RegNext(remD4, init = U(0, 9 bits))
+    val addrBD5 = RegNext((U(448, 9 bits) - remD4), init = U(0, 9 bits))
+    val quadD5  = RegNext(quadD4, init = U(0, 2 bits))
+    val quadD6  = RegNext(quadD5, init = U(0, 2 bits))
+    val quadD7  = RegNext(quadD6, init = U(0, 2 bits))
+  }
+
+  preRom.io.en_a   := ptValD5
+  preRom.io.addr_a := ptAddrBoot.addrAD5
+  preRom.io.en_b   := ptValD5
+  preRom.io.addr_b := ptAddrBoot.addrBD5
 
   // Hard DO_REG output register on quarter-wave ROM (2-cycle total ROM read latency)
   val romR    = RegNext(preRom.io.dout_a.asSInt)
   val romComp = RegNext(preRom.io.dout_b.asSInt)
 
-  val ptQuadD2 = new ClockingArea(bootCd) {
-    val q1 = RegNext(ptQuad, init = U(0, 2 bits))
-    val q2 = RegNext(q1, init = U(0, 2 bits))
-  }.q2
-  val ptIqD2 = RegNext(RegNext(ppIq))
+  val ptIqD1 = RegNext(ppIq)
+  val ptIqD2 = RegNext(ptIqD1)
   val ptIqD3 = RegNext(ptIqD2)
+  val ptIqD4 = RegNext(ptIqD3)
+  val ptIqD5 = RegNext(ptIqD4)
+  val ptIqD6 = RegNext(ptIqD5)
 
-  // Cycle 3: quadrant sign-flip
+  // Cycle 6: quadrant sign-flip
   val twPre = Reg(ComplexSInt(18))
-  switch(ptQuadD2) {
+  switch(ptAddrBoot.quadD7) {
     is(U(0, 2 bits)) { twPre.re := romR; twPre.im := -romComp }
     is(U(1, 2 bits)) { twPre.re := -romComp; twPre.im := -romR }
     is(U(2, 2 bits)) { twPre.re := -romR; twPre.im := romComp }
     is(U(3, 2 bits)) { twPre.re := romComp; twPre.im := romR }
   }
 
-  // Cycles 4..7: 4-mult <=18x18 complex multiply (Q1.15 * Q1.17 >> 16 = Q2.16)
+  // Cycles 7..11: 4-mult <=18x18 complex multiply (Q1.15 * Q1.17 >> 16 = Q2.16; 5-cycle latency)
   val preMul = new ComplexMul18(16, 18, shift = 16, outBits = 18)
-  preMul.io.a := ptIqD3
+  preMul.io.a := ptIqD6
   preMul.io.b := twPre
 
-  val ptValPipe = RegInit(U(0, 7 bits))
-  when(io.softReset) { ptValPipe := 0 } otherwise { ptValPipe := (ptValPipe(5 downto 0) ## ppValD2).asUInt }
+  val ptValPipe = RegInit(U(0, 11 bits))
+  when(io.softReset) { ptValPipe := 0 } otherwise { ptValPipe := (ptValPipe(9 downto 0) ## ppValD2).asUInt }
 
   // =========================================================================
   // 3. 128-pt Radix-2^2 DIF SDF FFT (Zero-Bubble 14x Streaming)
   // =========================================================================
   val sdf = new Stage1SdfFft128
   sdf.io.softReset := io.softReset
-  sdf.io.inValid   := ptValPipe(6)
+  sdf.io.inValid   := ptValPipe(10)
   sdf.io.inData    := preMul.io.res
 
   // =========================================================================
@@ -458,18 +609,18 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
   // =========================================================================
   val banks = Seq.fill(8)(new SdpBram(Bits(36 bits), 2048))
 
-  // Write side: scatter bit-reversed q & pass p into natural address 14*bitrev7(q) + p
-  val sdfWrP = RegInit(U(0, 4 bits))
-  val sdfWrQ = RegInit(U(0, 7 bits))
-  wrHopDone := False
+  // Write side: scatter bit-reversed q & pass p into natural address 14*bitrev7(q) + p (registered before 32x DP16KD!)
+  val sdfWrP       = RegInit(U(0, 4 bits))
+  val sdfWrQ       = RegInit(U(0, 7 bits))
+  val wrHopDonePre = False
   when(io.softReset) {
     sdfWrP := 0; sdfWrQ := 0
   } elsewhen (sdf.io.outValid) {
     when(sdfWrQ === U(127, 7 bits)) {
       sdfWrQ := 0
       when(sdfWrP === U(13, 4 bits)) {
-        sdfWrP    := 0
-        wrHopDone := True
+        sdfWrP       := 0
+        wrHopDonePre := True
       } otherwise {
         sdfWrP := sdfWrP + 1
       }
@@ -477,10 +628,20 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
       sdfWrQ := sdfWrQ + 1
     }
   }
+  val wrHopDoneR = RegNext(wrHopDonePre && !io.softReset, init = False)
+  wrHopDone := wrHopDoneR
 
   val bitrevQ   = sdfWrQ.reversed
-  val natWrAddr = (((bitrevQ.resize(11 bits) |<< 3) + (bitrevQ.resize(11 bits) |<< 2) + (bitrevQ.resize(11 bits) |<< 1)) + sdfWrP.resize(11 bits)).resize(11 bits)
+  val qTimes14  = ((bitrevQ.resize(11 bits) |<< 4) - (bitrevQ.resize(11 bits) |<< 1)).resize(11 bits)
+  val natWrAddr = (qTimes14 + sdfWrP.resize(11 bits)).resize(11 bits)
   val sdfWrBits = sdf.io.outData.re.asBits ## sdf.io.outData.im.asBits
+
+  val bankWrValR = RegNext(sdf.io.outValid && !io.softReset, init = False)
+  val bankWrBoot = new ClockingArea(bootCd) {
+    val wrBankR = RegNext(ppBoot.curWrBankIdx, init = U(0, 3 bits))
+    val wrAddrR = RegNext(natWrAddr, init = U(0, 11 bits))
+    val wrDataR = RegNext(sdfWrBits, init = B(0, 36 bits))
+  }
 
   // Read side: simultaneously stream rd_addr = 0..1791 across the other 7 banks (when hopIdx >= 8, i.e., old hopIdx >= 7)
   val combActive = RegInit(False)
@@ -495,8 +656,8 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
     combActive := False
   } otherwise {
     // Note: hopIdx was already incremented on the cycle BEFORE hopStartPl rises!
-    // So when hopStartPl is True, hopIdx == m + 1; valid 7 completed banks exist when m >= 7 <=> hopIdx >= 8.
-    when(hopStartPl && (hopIdx >= U(8, 41 bits))) {
+    // So when hopStartPl is True, hopIdx == m + 1; hopGe8R || hopIdx(3) is 0-CCU exact match for hopIdx >= 8!
+    when(hopStartPl && (hopGe8R || hopIdx(3))) {
       combActive        := True
       combBoot.rdAddr   := 0
       combBoot.rdP      := 0
@@ -515,9 +676,9 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
   }
 
   for (bIdx <- 0 until 8) {
-    banks(bIdx).io.wrEn   := sdf.io.outValid && (ppBoot.curWrBankIdx === U(bIdx, 3 bits))
-    banks(bIdx).io.wrAddr := natWrAddr
-    banks(bIdx).io.wrData := sdfWrBits
+    banks(bIdx).io.wrEn   := bankWrValR && (bankWrBoot.wrBankR === U(bIdx, 3 bits))
+    banks(bIdx).io.wrAddr := bankWrBoot.wrAddrR
+    banks(bIdx).io.wrData := bankWrBoot.wrDataR
     banks(bIdx).io.rdEn   := combActive
     banks(bIdx).io.rdAddr := combBoot.rdAddr
   }
@@ -533,64 +694,96 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
   val cPipeBoot = new ClockingArea(bootCd) {
     val baseD1 = RegNext(combBoot.baseBank, init = U(0, 3 bits))
     val baseD2 = RegNext(baseD1, init = U(0, 3 bits))
+    val baseD3 = RegNext(baseD2, init = U(0, 3 bits))
     val pD1    = RegNext(combBoot.rdP, init = U(0, 4 bits))
     val pD2    = RegNext(pD1, init = U(0, 4 bits))
     val pD3    = RegNext(pD2, init = U(0, 4 bits))
-    // Delay binK (0..1791) and winStart through 8 pipeline stages:
-    // 2 (BRAM) + 1 (rotator) + 1 (pre-add) + 2 (DspMul18) + 1 (sum) + 1 (round/sat) = 8 cycles
-    val kPipe = Vec(RegInit(U(0, 11 bits)), 8)
+    val pD4    = RegNext(pD3, init = U(0, 4 bits))
+    // Delay binK (0..1791) and winStart through 14 pipeline stages:
+    // 2 (BRAM) + 2 (2-stage rotator) + 2 (pre-add+rnd) + 2 (DspMul18) + 2 (sum tree) + 2 (Q5.16) + 2 (Q4.14) = 14 cycles
+    val kPipe = Vec(RegInit(U(0, 11 bits)), 14)
     kPipe(0) := combBoot.rdAddr
-    for (i <- 1 until 8) kPipe(i) := kPipe(i - 1)
-    val wsPipe = Vec(RegInit(U(0, 48 bits)), 8)
+    for (i <- 1 until 14) kPipe(i) := kPipe(i - 1)
+    val wsPipe = Vec(RegInit(U(0, 48 bits)), 14)
     wsPipe(0) := combBoot.winStart
-    for (i <- 1 until 8) wsPipe(i) := wsPipe(i - 1)
+    for (i <- 1 until 14) wsPipe(i) := wsPipe(i - 1)
   }
 
-  val combValPipe = RegInit(U(0, 8 bits))
-  when(io.softReset) { combValPipe := 0 } otherwise { combValPipe := (combValPipe(6 downto 0) ## combActive).asUInt }
+  val combValPipe = RegInit(U(0, 14 bits))
+  when(io.softReset) { combValPipe := 0 } otherwise { combValPipe := (combValPipe(12 downto 0) ## combActive).asUInt }
 
-  // Stage 3: Registered 7-to-7 cyclic barrel rotator (reset-free datapath)
-  val taps = Vec(Reg(ComplexSInt(18)), 7)
+  // Stages 3..4: 2-stage 4:1 -> 2:1 pipelined cyclic barrel rotator (cuts 8.03 ns cross-BRAM 8:1 MUX!)
+  val tapsLo = Vec(Reg(ComplexSInt(18)), 7)
+  val tapsHi = Vec(Reg(ComplexSInt(18)), 7)
+  val taps   = Vec(Reg(ComplexSInt(18)), 7)
   for (t <- 0 until 7) {
-    val sel = (cPipeBoot.baseD2 + U(t, 3 bits)).resize(3 bits)
-    taps(t) := bankVec(sel)
+    val sel3  = (cPipeBoot.baseD2 + U(t, 3 bits)).resize(3 bits)
+    val selLo = sel3(1 downto 0)
+    tapsLo(t) := bankVec(U(0, 1 bit) @@ selLo)
+    tapsHi(t) := bankVec(U(1, 1 bit) @@ selLo)
+    val sel3D3 = (cPipeBoot.baseD3 + U(t, 3 bits)).resize(3 bits)
+    taps(t) := Mux(sel3D3(2), tapsHi(t), tapsLo(t))
   }
 
-  // Stage 4: Conjugate / anti-conjugate pre-adders (convergent >>> 1 -> strictly <=18-bit!)
+  // Stage 5..6: 2-stage Conjugate / anti-conjugate pre-adders -> convergent >>> 1 (1 carry/cycle!)
   val (cMat, sMat) = RomGenerator.combineCoeffs
-  val spNeg        = cPipeBoot.pD3(0) // odd p => s_p = -1
+  val spNeg        = cPipeBoot.pD4(0) // odd p => s_p = -1
 
+  val uRRaw  = Vec(Reg(SInt(19 bits)), 3)
+  val uIRaw  = Vec(Reg(SInt(19 bits)), 3)
+  val vRRaw  = Vec(Reg(SInt(19 bits)), 3)
+  val vIRaw  = Vec(Reg(SInt(19 bits)), 3)
   val uRReg  = Vec(Reg(SInt(18 bits)), 3)
   val uIReg  = Vec(Reg(SInt(18 bits)), 3)
   val vRReg  = Vec(Reg(SInt(18 bits)), 3)
   val vIReg  = Vec(Reg(SInt(18 bits)), 3)
-  val cTwReg = Vec(Reg(SInt(18 bits)), 3)
-  val sTwReg = Vec(Reg(SInt(18 bits)), 3)
+  val cTwD1     = Vec(Reg(SInt(18 bits)), 3)
+  val sTwD1     = Vec(Reg(SInt(18 bits)), 3)
+  val sTwNegD1  = Vec(Reg(SInt(18 bits)), 3)
+  val cTwReg    = Vec(Reg(SInt(18 bits)), 3)
+  val sTwReg    = Vec(Reg(SInt(18 bits)), 3)
+  val sTwNegReg = Vec(Reg(SInt(18 bits)), 3)
 
   for (bIdx <- 0 until 3) {
-    val b    = bIdx + 1 // 1, 2, 3
-    val aR   = taps(b).re
-    val aI   = taps(b).im
-    val cR   = taps(7 - b).re
-    val cI   = taps(7 - b).im
-    val spCr = Mux(spNeg, -cR, cR)
-    val spCi = Mux(spNeg, -cI, cI)
+    val b  = bIdx + 1 // 1, 2, 3
+    val aR = taps(b).re.resize(19 bits)
+    val aI = taps(b).im.resize(19 bits)
+    val cR = taps(7 - b).re.resize(19 bits)
+    val cI = taps(7 - b).im.resize(19 bits)
 
-    uRReg(bIdx) := FixedPointOps.roundConvergentShift(aR.resize(19 bits) + spCr.resize(19 bits), 1).resize(18 bits)
-    uIReg(bIdx) := FixedPointOps.roundConvergentShift(aI.resize(19 bits) - spCi.resize(19 bits), 1).resize(18 bits)
-    vRReg(bIdx) := FixedPointOps.roundConvergentShift(aI.resize(19 bits) + spCi.resize(19 bits), 1).resize(18 bits)
-    vIReg(bIdx) := FixedPointOps.roundConvergentShift(spCr.resize(19 bits) - aR.resize(19 bits), 1).resize(18 bits)
+    // Avoid -cR/-cI pre-negation carry chain: choose +/- directly
+    val sumRe = aR + cR
+    val difRe = aR - cR
+    val sumIm = aI + cI
+    val difIm = aI - cI
 
-    val cVec = Vec(cMat(bIdx).map(v => S(v, 18 bits)))
-    val sVec = Vec(sMat(bIdx).map(v => S(v, 18 bits)))
-    cTwReg(bIdx) := cVec(cPipeBoot.pD3)
-    sTwReg(bIdx) := sVec(cPipeBoot.pD3)
+    uRRaw(bIdx) := Mux(spNeg, difRe, sumRe)
+    uIRaw(bIdx) := Mux(spNeg, sumIm, difIm)
+    vRRaw(bIdx) := Mux(spNeg, difIm, sumIm)
+    // vIRaw stores -(spCr - aR): for spNeg=0 => aR - cR = difRe; for spNeg=1 => aR + cR = sumRe.
+    // Compensated bit-exactly by multiplying against -sMat in mulVI (0 negation carry!)
+    vIRaw(bIdx) := Mux(spNeg, sumRe, difRe)
+
+    val cVec    = Vec(cMat(bIdx).map(v => S(v, 18 bits)))
+    val sVec    = Vec(sMat(bIdx).map(v => S(v, 18 bits)))
+    val sNegVec = Vec(sMat(bIdx).map(v => S(-v, 18 bits)))
+    cTwD1(bIdx)    := cVec(cPipeBoot.pD4)
+    sTwD1(bIdx)    := sVec(cPipeBoot.pD4)
+    sTwNegD1(bIdx) := sNegVec(cPipeBoot.pD4)
+
+    uRReg(bIdx)     := FixedPointOps.roundConvergentShift(uRRaw(bIdx), 1).resize(18 bits)
+    uIReg(bIdx)     := FixedPointOps.roundConvergentShift(uIRaw(bIdx), 1).resize(18 bits)
+    vRReg(bIdx)     := FixedPointOps.roundConvergentShift(vRRaw(bIdx), 1).resize(18 bits)
+    vIReg(bIdx)     := FixedPointOps.roundConvergentShift(vIRaw(bIdx), 1).resize(18 bits)
+    cTwReg(bIdx)    := cTwD1(bIdx)
+    sTwReg(bIdx)    := sTwD1(bIdx)
+    sTwNegReg(bIdx) := sTwNegD1(bIdx)
   }
 
-  // Delay tap(0) by 1 (pre-add) + 2 (DspMul18) = 3 cycles to align with multiplier products
-  val z0D3 = RegNext(RegNext(RegNext(taps(0))))
+  // Delay tap(0) by 2 (pre-add+rnd) + 2 (DspMul18) = 4 cycles to align with multiplier products
+  val z0D4 = RegNext(RegNext(RegNext(RegNext(taps(0)))))
 
-  // Stages 5..6: 12x single-cycle <=18x18 DSP multipliers
+  // Stages 6..7: 12x single-cycle <=18x18 DSP multipliers
   val mulUR = Seq.fill(3)(new DspMul18(18, 18))
   val mulUI = Seq.fill(3)(new DspMul18(18, 18))
   val mulVR = Seq.fill(3)(new DspMul18(18, 18))
@@ -599,31 +792,33 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
     mulUR(bIdx).io.a := uRReg(bIdx); mulUR(bIdx).io.b := cTwReg(bIdx)
     mulUI(bIdx).io.a := uIReg(bIdx); mulUI(bIdx).io.b := sTwReg(bIdx)
     mulVR(bIdx).io.a := vRReg(bIdx); mulVR(bIdx).io.b := cTwReg(bIdx)
-    mulVI(bIdx).io.a := vIReg(bIdx); mulVI(bIdx).io.b := sTwReg(bIdx)
+    mulVI(bIdx).io.a := vIReg(bIdx); mulVI(bIdx).io.b := sTwNegReg(bIdx)
   }
 
-  // Stage 7: Exact 39-bit accumulation with z0 << 16
-  val accReSum = (z0D3.re.resize(39 bits) |<< 16) +
-    mulUR(0).io.p.resize(39 bits) + mulUI(0).io.p.resize(39 bits) +
-    mulUR(1).io.p.resize(39 bits) + mulUI(1).io.p.resize(39 bits) +
-    mulUR(2).io.p.resize(39 bits) + mulUI(2).io.p.resize(39 bits)
-  val accImSum = (z0D3.im.resize(39 bits) |<< 16) +
-    mulVR(0).io.p.resize(39 bits) + mulVI(0).io.p.resize(39 bits) +
-    mulVR(1).io.p.resize(39 bits) + mulVI(1).io.p.resize(39 bits) +
-    mulVR(2).io.p.resize(39 bits) + mulVI(2).io.p.resize(39 bits)
+  // Stage 8..9: Pipelined 2-stage 39-bit accumulation with z0 << 16 (cuts 7-term adder tree in half)
+  val accReA   = RegNext((z0D4.re.resize(39 bits) |<< 16) + mulUR(0).io.p.resize(39 bits) + mulUI(0).io.p.resize(39 bits))
+  val accReB   = RegNext(mulUR(1).io.p.resize(39 bits) + mulUI(1).io.p.resize(39 bits))
+  val accReC   = RegNext(mulUR(2).io.p.resize(39 bits) + mulUI(2).io.p.resize(39 bits))
+  val accImA   = RegNext((z0D4.im.resize(39 bits) |<< 16) + mulVR(0).io.p.resize(39 bits) + mulVI(0).io.p.resize(39 bits))
+  val accImB   = RegNext(mulVR(1).io.p.resize(39 bits) + mulVI(1).io.p.resize(39 bits))
+  val accImC   = RegNext(mulVR(2).io.p.resize(39 bits) + mulVI(2).io.p.resize(39 bits))
 
-  val accReReg = RegNext(accReSum)
-  val accImReg = RegNext(accImSum)
+  val accReReg = RegNext(accReA + accReB + accReC)
+  val accImReg = RegNext(accImA + accImB + accImC)
 
-  // Stage 8: Q5.16 (21b) -> Q4.14 (18b) convergent round + symmetric saturation
-  val combRe21 = FixedPointOps.satSigned(FixedPointOps.roundConvergentShift(accReReg, 16), 21)
-  val combIm21 = FixedPointOps.satSigned(FixedPointOps.roundConvergentShift(accImReg, 16), 21)
-  val magRe18  = RegNext(FixedPointOps.satSigned(FixedPointOps.roundConvergentShift(combRe21, cfg.combineMagShift), 18))
-  val magIm18  = RegNext(FixedPointOps.satSigned(FixedPointOps.roundConvergentShift(combIm21, cfg.combineMagShift), 18))
+  // Stage 10..13: Split 39b rnd -> 21b sat -> Q4.14 rnd -> 18b sat (cuts 8.45 ns magRe18/magIm18!)
+  val rndRe24  = RegNext(FixedPointOps.roundConvergentShift(accReReg, 16))
+  val rndIm24  = RegNext(FixedPointOps.roundConvergentShift(accImReg, 16))
+  val combRe21 = RegNext(FixedPointOps.satSigned(rndRe24, 21))
+  val combIm21 = RegNext(FixedPointOps.satSigned(rndIm24, 21))
+  val magRndRe = RegNext(FixedPointOps.roundConvergentShift(combRe21, cfg.combineMagShift))
+  val magRndIm = RegNext(FixedPointOps.roundConvergentShift(combIm21, cfg.combineMagShift))
+  val magRe18  = RegNext(FixedPointOps.satSigned(magRndRe, 18))
+  val magIm18  = RegNext(FixedPointOps.satSigned(magRndIm, 18))
 
-  io.outValid    := combValPipe(7)
-  io.outBinK     := cPipeBoot.kPipe(7)
-  io.outWinStart := cPipeBoot.wsPipe(7)
+  io.outValid    := combValPipe(13)
+  io.outBinK     := cPipeBoot.kPipe(13)
+  io.outWinStart := cPipeBoot.wsPipe(13)
   io.outMagRe    := magRe18
   io.outMagIm    := magIm18
 }

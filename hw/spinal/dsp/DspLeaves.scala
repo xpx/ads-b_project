@@ -39,11 +39,12 @@ class DspMul18(val aWidth: Int, val bWidth: Int) extends Component {
 /** Standard 4-multiplier complex multiplier (<=18x18 signed) with convergent rounding and
   * symmetric saturation. Exact match to `complex_mul18` in sim/golden_model/fixed_point.py.
   *
-  * Fixed latency = 4 clock cycles (all datapath registers strictly reset-free):
+  * Fixed latency = 5 clock cycles (all datapath registers strictly reset-free):
   *   Cycle 1: A/B input regs (inside 4x DspMul18)
   *   Cycle 2: M product regs (inside 4x DspMul18)
-  *   Cycle 3: P post-adder regs with constant half-LSB rounding bias injected
-  *   Cycle 4: Tie-to-even clear + symmetric saturation output regs
+  *   Cycle 3: Pure 2-input post-adder regs (RR-II, RI+IR)
+  *   Cycle 4: Half-LSB rounding bias regs (+half; upper-slice carry only)
+  *   Cycle 5: Tie-to-even clear + zero-carry symmetric saturation output regs
   */
 class ComplexMul18(
     val aWidth: Int,
@@ -71,15 +72,19 @@ class ComplexMul18(
   mulRI.io.a := io.a.re; mulRI.io.b := io.b.im
   mulIR.io.a := io.a.im; mulIR.io.b := io.b.re
 
-  // Stage 3: DSP post-adder + half-LSB rounding bias (2 extra sign bits prevent any overflow)
-  val pWidth = aWidth + bWidth + 2
-  val half   = S(BigInt(1) << (shift - 1), pWidth bits)
-  val rePReg = RegNext(mulRR.io.p.resize(pWidth) - mulII.io.p.resize(pWidth) + half)
-  val imPReg = RegNext(mulRI.io.p.resize(pWidth) + mulIR.io.p.resize(pWidth) + half)
+  // Stage 3: Pure 2-input DSP post-adder (2 extra sign bits prevent any overflow)
+  val pWidth   = aWidth + bWidth + 2
+  val half     = S(BigInt(1) << (shift - 1), pWidth bits)
+  val reRawReg = RegNext(mulRR.io.p.resize(pWidth) - mulII.io.p.resize(pWidth))
+  val imRawReg = RegNext(mulRI.io.p.resize(pWidth) + mulIR.io.p.resize(pWidth))
 
-  // Stage 4: Tie-to-even + symmetric saturation (separate register stage after P-reg)
+  // Stage 4: Constant half-LSB bias injection (separates +half from 38b sub/add AND from satSigned!)
+  val rePReg = RegNext(reRawReg + half)
+  val imPReg = RegNext(imRawReg + half)
+
+  // Stage 5: Zero-carry tie-to-even clear + zero-carry symmetric saturation
   def finishRoundSat(pReg: SInt): SInt = {
-    val shifted = (pReg >> shift).resize(pWidth - shift)
+    val shifted = pReg(pWidth - 1 downto shift)
     val isTie   = pReg(shift - 1 downto 0) === 0
     val even    = Mux(isTie, (shifted(shifted.getWidth - 1 downto 1) ## False).asSInt, shifted)
     FixedPointOps.satSigned(even, outBits)
@@ -90,7 +95,7 @@ class ComplexMul18(
 }
 
 /** 0-DSP shift-add multiply by sqrt(2)/2 = 92682 / 2^17 (exact match to csd_mul_inv_sqrt2).
-  * 92682 = 2^16 + 2^14 + 2^13 + 2^11 + 2^9 + 2^3 + 2^1 (6 additions, 2-cycle pipelined).
+  * 92682 = 2^16 + 2^14 + 2^13 + 2^11 + 2^9 + 2^3 + 2^1 (4-cycle 2-input adder tree for 128+ MHz).
   */
 class CsdMulInvSqrt2(val width: Int = 18) extends Component {
   val io = new Bundle {
@@ -98,9 +103,17 @@ class CsdMulInvSqrt2(val width: Int = 18) extends Component {
     val res = out SInt (width bits)
   }
 
-  val xExt = io.x.resize(width + 17 bits)
-  val s1a  = RegNext((xExt |<< 16) + (xExt |<< 14) + (xExt |<< 13) + (xExt |<< 11))
-  val s1b  = RegNext((xExt |<< 9) + (xExt |<< 3) + (xExt |<< 1))
-  val acc  = s1a + s1b
-  io.res := RegNext(FixedPointOps.satSigned(FixedPointOps.roundConvergentShift(acc, 17), width))
+  val xExt   = io.x.resize(width + 18 bits)
+  val s1a0   = RegNext((xExt |<< 16) + (xExt |<< 14))
+  val s1a1   = RegNext((xExt |<< 13) + (xExt |<< 11))
+  val s1b0   = RegNext((xExt |<< 9) + (xExt |<< 3))
+  // Fold half-LSB rounding bias (2^16) into s1b1 to eliminate an adder on the output cycle
+  val s1b1   = RegNext((xExt |<< 1) + S(BigInt(1) << 16, width + 18 bits))
+  val s2a    = RegNext(s1a0 + s1a1)
+  val s2b    = RegNext(s1b0 + s1b1)
+  val biased = RegNext(s2a + s2b)
+  val yShift = biased(width + 17 downto 17)
+  val isTie  = biased(16 downto 0) === 0
+  val yEven  = (yShift(yShift.getWidth - 1 downto 1) ## False).asSInt
+  io.res := RegNext(FixedPointOps.satSigned(Mux(isTie, yEven, yShift), width))
 }

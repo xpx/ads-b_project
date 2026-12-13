@@ -93,6 +93,16 @@ class AdsbCsrSlave(val cfg: AdsbRxConfig) extends Component {
 
   softResetPulse := False
 
+  // Register incoming status pulses by 1 cycle to isolate cross-chip routing from CSR flags/counters
+  val evIqOvf        = RegNext(io.status.iqOverflowPulse, init = False)
+  val evTrigRx       = RegNext(io.status.trigRxPulse, init = False)
+  val evTrigServed   = RegNext(io.status.trigServedPulse, init = False)
+  val evTrigFifoDrop = RegNext(io.status.trigFifoDropPulse, init = False)
+  val evTrigStale    = RegNext(io.status.trigStaleDropPulse, init = False)
+  val evRingOverrun  = RegNext(io.status.ringOverrunPulse, init = False)
+  val evFrameOut     = RegNext(io.status.frameOutPulse, init = False)
+  val evFrameDrop    = RegNext(io.status.frameDropPulse, init = False)
+
   when(softResetPulse) {
     flagIqOvf        := False
     flagTrigFifoOvf  := False
@@ -107,36 +117,50 @@ class AdsbCsrSlave(val cfg: AdsbRxConfig) extends Component {
     cntFramesOut     := 0
     cntFrameDrop     := 0
   } otherwise {
-    when(io.status.iqOverflowPulse) { flagIqOvf := True }
-    when(io.status.trigFifoDropPulse) { flagTrigFifoOvf := True }
-    when(io.status.trigStaleDropPulse) { flagTrigStaleOvf := True }
-    when(io.status.ringOverrunPulse) { flagRingOvf := True }
-    when(io.status.frameDropPulse) { flagFrameDropOvf := True }
+    when(evIqOvf) { flagIqOvf := True }
+    when(evTrigFifoDrop) { flagTrigFifoOvf := True }
+    when(evTrigStale) { flagTrigStaleOvf := True }
+    when(evRingOverrun) { flagRingOvf := True }
+    when(evFrameDrop) { flagFrameDropOvf := True }
 
-    when(io.status.trigRxPulse) { cntTrigRx := cntTrigRx + 1 }
-    when(io.status.trigServedPulse) { cntTrigServed := cntTrigServed + 1 }
-    when(io.status.trigFifoDropPulse) { cntDropFifo := cntDropFifo + 1 }
-    when(io.status.trigStaleDropPulse) { cntDropStale := cntDropStale + 1 }
-    when(io.status.ringOverrunPulse) { cntRingOverrun := cntRingOverrun + 1 }
-    when(io.status.frameOutPulse) { cntFramesOut := cntFramesOut + 1 }
-    when(io.status.frameDropPulse) { cntFrameDrop := cntFrameDrop + 1 }
+    when(evTrigRx) { cntTrigRx := cntTrigRx + 1 }
+    when(evTrigServed) { cntTrigServed := cntTrigServed + 1 }
+    when(evTrigFifoDrop) { cntDropFifo := cntDropFifo + 1 }
+    when(evTrigStale) { cntDropStale := cntDropStale + 1 }
+    when(evRingOverrun) { cntRingOverrun := cntRingOverrun + 1 }
+    when(evFrameOut) { cntFramesOut := cntFramesOut + 1 }
+    when(evFrameDrop) { cntFrameDrop := cntFrameDrop + 1 }
   }
 
   // =========================================================================
-  // AXI4-Lite Write Channel (accept AW & W simultaneously when B is free)
+  // AXI4-Lite Write Channel (1-cycle registered decode for 128+ MHz on ECP5)
   // =========================================================================
   val bvalidReg = RegInit(False)
-  val wrFire    = io.axil.awvalid && io.axil.wvalid && (!bvalidReg || io.axil.bready)
+  val wrPendReg = RegInit(False)
+  val wrBoot = new ClockingArea(bootCd) {
+    val wrAddr = RegInit(U(0, 6 bits))
+    val wrData = RegInit(B(0, 32 bits))
+  }
+  val wrFire = io.axil.awvalid && io.axil.wvalid && !wrPendReg && (!bvalidReg || io.axil.bready)
 
   io.axil.awready := wrFire
   io.axil.wready  := wrFire
   io.axil.bvalid  := bvalidReg
   io.axil.bresp   := B"00" // OKAY
 
+  when(bvalidReg && io.axil.bready) {
+    bvalidReg := False
+  }
   when(wrFire) {
+    wrPendReg     := True
+    wrBoot.wrAddr := io.axil.awaddr(7 downto 2)
+    wrBoot.wrData := io.axil.wdata
+  }
+  when(wrPendReg) {
+    wrPendReg := False
     bvalidReg := True
-    val w = io.axil.wdata
-    switch(io.axil.awaddr(7 downto 2)) {
+    val w = wrBoot.wrData
+    switch(wrBoot.wrAddr) {
       is(U(0x00 >> 2, 6 bits)) {
         enableDcBlocker    := w(0)
         enableDcNotch      := w(1)
@@ -183,62 +207,104 @@ class AdsbCsrSlave(val cfg: AdsbRxConfig) extends Component {
         when(w(4)) { flagFrameDropOvf := False }
       }
     }
-  } elsewhen (io.axil.bready) {
-    bvalidReg := False
   }
 
   // =========================================================================
-  // AXI4-Lite Read Channel
+  // AXI4-Lite Read Channel (3-cycle registered addr -> 3-bit bank MUX -> out)
   // =========================================================================
-  val rvalidReg = RegInit(False)
+  val rvalidReg  = RegInit(False)
+  val rdPend1Reg = RegInit(False)
+  val rdPend2Reg = RegInit(False)
   val rdataBoot = new ClockingArea(bootCd) {
-    val rdata = RegInit(B(0, 32 bits))
+    val rdAddr    = RegInit(U(0, 6 bits))
+    val rdBankSel = RegInit(U(0, 2 bits))
+    val rdBank0   = RegInit(B(0, 32 bits))
+    val rdBank1   = RegInit(B(0, 32 bits))
+    val rdBank2   = RegInit(B(0, 32 bits))
+    val rdata     = RegInit(B(0, 32 bits))
   }
-  val rdFire = io.axil.arvalid && (!rvalidReg || io.axil.rready)
+  val rdFire = io.axil.arvalid && !rdPend1Reg && !rdPend2Reg && (!rvalidReg || io.axil.rready)
 
   io.axil.arready := rdFire
   io.axil.rvalid  := rvalidReg
   io.axil.rdata   := rdataBoot.rdata
   io.axil.rresp   := B"00" // OKAY
 
+  when(rvalidReg && io.axil.rready) {
+    rvalidReg := False
+  }
+
+  when(rdPend2Reg) {
+    rdPend2Reg      := False
+    rvalidReg       := True
+    rdataBoot.rdata := rdataBoot.rdBankSel.mux(
+      U(0, 2 bits) -> rdataBoot.rdBank0,
+      U(1, 2 bits) -> rdataBoot.rdBank1,
+      default      -> rdataBoot.rdBank2,
+    )
+  }
+
   when(rdFire) {
-    rvalidReg := True
-    val rd = B(0, 32 bits)
-    switch(io.axil.araddr(7 downto 2)) {
-      is(U(0x00 >> 2, 6 bits)) {
-        rd := B(0, 24 bits) ## requireIcaoHit2Bit ## enableIcaoCache ## enableSoftGate ##
-          enable2BitCrc ## enable1BitCrc ## enableSpurBlank ## enableDcNotch ## enableDcBlocker
-      }
-      is(U(0x04 >> 2, 6 bits)) { rd := dcGateThresh.asBits ## B(0, 12 bits) ## dcAlphaShift.asBits }
-      is(U(0x08 >> 2, 6 bits)) { rd := B(0, 4 bits) ## dcNotchHalfBins.asBits ## B"0" ## modesHalfBwBins.asBits ## loOffsetBin.asBits }
-      is(U(0x0c >> 2, 6 bits)) { rd := preMultQ8.asBits ## detMultQ8.asBits }
-      is(U(0x10 >> 2, 6 bits)) { rd := B(0, 4 bits) ## minPersistHops.asBits ## osCfarAlphaShift.asBits ## spurAlphaShift.asBits ## spurMultQ8.asBits }
-      is(U(0x14 >> 2, 6 bits)) { rd := dupSuppressSamples.asBits ## B(0, 8 bits) ## softGateCoeff.asBits }
-      is(U(0x18 >> 2, 6 bits)) { rd := loOffsetQ1_31.asBits }
-      is(U(0x20 >> 2, 6 bits)) { rd := B(0, 27 bits) ## flagFrameDropOvf ## flagRingOvf ## flagTrigStaleOvf ## flagTrigFifoOvf ## flagIqOvf }
-      is(U(0x24 >> 2, 6 bits)) { rd := cntTrigRx.asBits }
-      is(U(0x28 >> 2, 6 bits)) { rd := cntTrigServed.asBits }
-      is(U(0x2c >> 2, 6 bits)) { rd := cntDropFifo.asBits }
-      is(U(0x30 >> 2, 6 bits)) { rd := cntDropStale.asBits }
-      is(U(0x34 >> 2, 6 bits)) { rd := cntRingOverrun.asBits }
-      is(U(0x38 >> 2, 6 bits)) { rd := cntFramesOut.asBits }
-      is(U(0x3c >> 2, 6 bits)) { rd := cntFrameDrop.asBits }
+    rdPend1Reg       := True
+    rdataBoot.rdAddr := io.axil.araddr(7 downto 2)
+  }
+
+  when(rdPend1Reg) {
+    rdPend1Reg := False
+    rdPend2Reg := True
+    val a6 = rdataBoot.rdAddr
+    when(a6 < U(0x24 >> 2, 6 bits)) {
+      rdataBoot.rdBankSel := U(0, 2 bits)
+    } elsewhen (a6 < U(0x40 >> 2, 6 bits)) {
+      rdataBoot.rdBankSel := U(1, 2 bits)
+    } otherwise {
+      rdataBoot.rdBankSel := U(2, 2 bits)
+    }
+
+    // Bank 0 addresses 0x00..0x18 are word indices 0..6 + 0x20 is index 8 -> 3-bit 8:1 MUX + bit-3 select (2 LUTs!)
+    val b0Lo = a6(2 downto 0).mux(
+      U(0, 3 bits) -> (B(0, 24 bits) ## requireIcaoHit2Bit ## enableIcaoCache ## enableSoftGate ##
+        enable2BitCrc ## enable1BitCrc ## enableSpurBlank ## enableDcNotch ## enableDcBlocker),
+      U(1, 3 bits) -> (dcGateThresh.asBits ## B(0, 12 bits) ## dcAlphaShift.asBits),
+      U(2, 3 bits) -> (B(0, 4 bits) ## dcNotchHalfBins.asBits ## B"0" ## modesHalfBwBins.asBits ## loOffsetBin.asBits),
+      U(3, 3 bits) -> (preMultQ8.asBits ## detMultQ8.asBits),
+      U(4, 3 bits) -> (B(0, 4 bits) ## minPersistHops.asBits ## osCfarAlphaShift.asBits ## spurAlphaShift.asBits ## spurMultQ8.asBits),
+      U(5, 3 bits) -> (dupSuppressSamples.asBits ## B(0, 8 bits) ## softGateCoeff.asBits),
+      U(6, 3 bits) -> loOffsetQ1_31.asBits,
+      default      -> B(0, 32 bits),
+    )
+    val b0Flags = B(0, 27 bits) ## flagFrameDropOvf ## flagRingOvf ## flagTrigStaleOvf ## flagTrigFifoOvf ## flagIqOvf
+    rdataBoot.rdBank0 := Mux(a6(3), Mux(a6(2 downto 0) === 0, b0Flags, B(0, 32 bits)), b0Lo)
+
+    // Bank 1 addresses 0x24..0x3c are 9..15 (a6(2 downto 0) = 1..7) -> pure 3-bit 8:1 MUX (2 LUTs!)
+    val b1 = a6(2 downto 0).mux(
+      U(1, 3 bits) -> cntTrigRx.asBits,
+      U(2, 3 bits) -> cntTrigServed.asBits,
+      U(3, 3 bits) -> cntDropFifo.asBits,
+      U(4, 3 bits) -> cntDropStale.asBits,
+      U(5, 3 bits) -> cntRingOverrun.asBits,
+      U(6, 3 bits) -> cntFramesOut.asBits,
+      U(7, 3 bits) -> cntFrameDrop.asBits,
+      default      -> B(0, 32 bits),
+    )
+    rdataBoot.rdBank1 := b1
+
+    val b2 = B(0, 32 bits)
+    switch(a6) {
       is(U(0x40 >> 2, 6 bits)) {
-        rd                         := io.status.sampleCnt(31 downto 0).asBits
+        b2                         := io.status.sampleCnt(31 downto 0).asBits
         latchBoot.sampleCntHiLatch := io.status.sampleCnt(47 downto 32)
       }
-      is(U(0x44 >> 2, 6 bits)) { rd := B(0, 16 bits) ## latchBoot.sampleCntHiLatch.asBits }
+      is(U(0x44 >> 2, 6 bits)) { b2 := B(0, 16 bits) ## latchBoot.sampleCntHiLatch.asBits }
       is(U(0x48 >> 2, 6 bits)) {
-        rd                          := io.status.noiseFloorU36(31 downto 0).asBits
+        b2                          := io.status.noiseFloorU36(31 downto 0).asBits
         latchBoot.noiseFloorHiLatch := io.status.noiseFloorU36(35 downto 32)
       }
-      is(U(0x4c >> 2, 6 bits)) { rd := B(0, 28 bits) ## latchBoot.noiseFloorHiLatch.asBits }
-      is(U(0x78 >> 2, 6 bits)) { rd := U(cfg.ringDepth, 16 bits).asBits ## U(cfg.trigFifoDepth, 8 bits).asBits ## U(16, 8 bits).asBits }
-      is(U(0x7c >> 2, 6 bits)) { rd := B(cfg.buildId, 32 bits) }
+      is(U(0x4c >> 2, 6 bits)) { b2 := B(0, 28 bits) ## latchBoot.noiseFloorHiLatch.asBits }
+      is(U(0x78 >> 2, 6 bits)) { b2 := U(cfg.ringDepth, 16 bits).asBits ## U(cfg.trigFifoDepth, 8 bits).asBits ## U(16, 8 bits).asBits }
+      is(U(0x7c >> 2, 6 bits)) { b2 := B(cfg.buildId, 32 bits) }
     }
-    rdataBoot.rdata := rd
-  } elsewhen (io.axil.rready) {
-    rvalidReg := False
+    rdataBoot.rdBank2 := b2
   }
 
   // Drive CSR output bundle

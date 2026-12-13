@@ -10,7 +10,8 @@ import scala.util.Random
 
 class Stage4To6AndCoreSpec extends AnyFunSuite {
 
-  private def makeSimCfg = SimConfig.withConfig(AdsbSpinalConfig("simWorkspace"))
+  private def makeSimCfg =
+    SimConfig.addSimulatorFlag("-Wno-fatal").withConfig(AdsbSpinalConfig("simWorkspace"))
 
   // Mode-S CRC-24 encode helper (88-bit message -> valid 112-bit BigInt)
   private def encodeModes112(msg88: BigInt): BigInt = {

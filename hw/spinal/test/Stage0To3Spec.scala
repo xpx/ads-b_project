@@ -11,7 +11,8 @@ import scala.util.Random
 
 class Stage0To3Spec extends AnyFunSuite {
 
-  private def makeSimCfg = SimConfig.withConfig(AdsbSpinalConfig("simWorkspace"))
+  private def makeSimCfg =
+    SimConfig.addSimulatorFlag("-Wno-fatal").withConfig(AdsbSpinalConfig("simWorkspace"))
 
   // Helper: bit-exact Scala reference for Stage 0 DC blocker
   private def refStage0(
@@ -73,18 +74,22 @@ class Stage0To3Spec extends AnyFunSuite {
       val gotI = ArrayBuffer.empty[Int]
       val gotQ = ArrayBuffer.empty[Int]
 
-      for (i <- 0 until n) {
+      var i = 0
+      while (i < n) {
         dut.io.inIq.valid #= true
         dut.io.inIq.payload.re #= inI(i)
         dut.io.inIq.payload.im #= inQ(i)
         dut.clockDomain.waitSampling()
+        if (dut.io.inIq.ready.toBoolean) {
+          i += 1
+        }
         if (dut.io.outIq.valid.toBoolean) {
           gotI += dut.io.outIq.payload.re.toInt
           gotQ += dut.io.outIq.payload.im.toInt
         }
       }
       dut.io.inIq.valid #= false
-      for (_ <- 0 until 5) {
+      for (_ <- 0 until 8) {
         dut.clockDomain.waitSampling()
         if (dut.io.outIq.valid.toBoolean) {
           gotI += dut.io.outIq.payload.re.toInt

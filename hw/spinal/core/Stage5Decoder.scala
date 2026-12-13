@@ -95,15 +95,20 @@ class Stage5Decoder(
   // =========================================================================
   // 2. Overlapped Streaming Front-End (during Stage 4 Pass 2)
   // =========================================================================
-  // Delay stream by 2 cycles so mMem[mfIdx - 896] read aligns with sliding CRC update
+  // Delay stream by 6 cycles (1 reg mMem rdAddr + 2 mMem BRAM + 1 abs + 1 sat + 1 phase pre-read)
   val sValD1 = RegInit(False)
   val sValD2 = RegInit(False)
-  val clearAll = io.csr.softReset || io.jobAbort
+  val sValD3 = RegInit(False)
+  val sValD4 = RegInit(False)
+  val sValD5 = RegInit(False)
+  val sValD6 = RegInit(False)
+  // Register clearAll locally inside Stage 5 to isolate cross-chip Stage 3 jobAbort routing (cuts 8.37/8.13 ns!)
+  val clearAll = RegNext(io.csr.softReset || io.jobAbort, init = False)
 
   when(clearAll || io.jobStart) {
-    sValD1 := False; sValD2 := False
+    sValD1 := False; sValD2 := False; sValD3 := False; sValD4 := False; sValD5 := False; sValD6 := False
   } otherwise {
-    sValD1 := io.mfValid; sValD2 := sValD1
+    sValD1 := io.mfValid; sValD2 := sValD1; sValD3 := sValD2; sValD4 := sValD3; sValD5 := sValD4; sValD6 := sValD5
   }
 
   val stBoot = new ClockingArea(bootCd) {
@@ -112,28 +117,89 @@ class Stage5Decoder(
 
     val idxD1  = RegNext(io.mfIdx, init = U(0, 11 bits))
     val idxD2  = RegNext(idxD1, init = U(0, 11 bits))
+    val idxD3  = RegNext(idxD2, init = U(0, 11 bits))
+    val idxD4  = RegNext(idxD3, init = U(0, 11 bits))
+    val idxD5  = RegNext(idxD4, init = U(0, 11 bits))
+    val idxD6  = RegNext(idxD5, init = U(0, 11 bits))
     val bitD1  = RegNext(!io.mfM.msb, init = False) // hard_bit = (m >= 0)
     val bitD2  = RegNext(bitD1, init = False)
+    val bitD3  = RegNext(bitD2, init = False)
+    val bitD4  = RegNext(bitD3, init = False)
+    val bitD5  = RegNext(bitD4, init = False)
+    val bitD6  = RegNext(bitD5, init = False)
     val llrD1  = RegNext(io.mfLlr, init = U(0, 16 bits))
     val llrD2  = RegNext(llrD1, init = U(0, 16 bits))
+    val llrD3  = RegNext(llrD2, init = U(0, 16 bits))
+    val llrD4  = RegNext(llrD3, init = U(0, 16 bits))
+    val llrD5  = RegNext(llrD4, init = U(0, 16 bits))
+    val llrD6  = RegNext(llrD5, init = U(0, 16 bits))
     val sdcD1  = RegNext(io.mfSdc, init = S(0, 28 bits))
     val sdcD2  = RegNext(sdcD1, init = S(0, 28 bits))
+    val sdcD3  = RegNext(sdcD2, init = S(0, 28 bits))
+    val sdcD4  = RegNext(sdcD3, init = S(0, 28 bits))
+    val sdcD5  = RegNext(sdcD4, init = S(0, 28 bits))
+    val sdcD6  = RegNext(sdcD5, init = S(0, 28 bits))
+    val mRdAbsD4    = RegInit(U(0, 21 bits))
+    val lOutD5      = RegInit(U(0, 16 bits))
+    val lDiffD6     = RegInit(S(0, 17 bits))
+    // Pre-read distributed phaseStateMem & bitCnt at Cycle 5 (idxD5) -> zero RAW hazard (8 cycles between same ph!)
+    val phaseWordD6 = RegInit(B(0, 159 bits))
+    val cntCurD6    = RegInit(U(0, 7 bits))
+    val cntIsZeroD6 = RegInit(True)
+    val cntIsFullD6 = RegInit(False)
+    val inEvalD6    = RegInit(False)
 
-    // 8-phase sliding CRC-24 state (reset fresh on every io.jobStart)
-    val lfsr   = Vec(RegInit(B(0, 24 bits)), 8)
-    val sr112  = Vec(RegInit(B(0, 112 bits)), 8)
-    val sumLlr = Vec(RegInit(U(0, 23 bits)), 8)
-    val bitCnt = Vec(RegInit(U(0, 7 bits)), 8)
+    // 8-phase bit counts + 1-bit zero/full flags (eliminates 7-bit zero-detect after 8:1 MUX; cuts 8.50 ns!)
+    val bitCnt       = Vec(RegInit(U(0, 7 bits)), 8)
+    val bitCntIsZero = Vec(RegInit(True), 8)
+    val bitCntIsFull = Vec(RegInit(False), 8)
 
-    // Pipeline registers aligning 2-cycle CrcCorrector lookup
-    val cTauD1    = RegInit(U(0, 9 bits)); val cTauD2 = RegInit(U(0, 9 bits))
-    val cSrD1     = RegInit(B(0, 112 bits)); val cSrD2 = RegInit(B(0, 112 bits))
-    val cSynZD1   = RegInit(False); val cSynZD2 = RegInit(False)
-    val cSumLlrD1 = RegInit(U(0, 23 bits)); val cSumLlrD2 = RegInit(U(0, 23 bits))
-    val cSdcD1    = RegInit(S(0, 28 bits)); val cSdcD2 = RegInit(S(0, 28 bits))
+    // Pipeline registers aligning 1-cycle syndrome reg + 5-cycle CrcCorrector + 3-cycle flip1/flip2/mux split
+    val cSynIn    = RegInit(B(0, 24 bits))
+    val cTauPipe  = Vec(RegInit(U(0, 9 bits)), 6)
+    val cSrPipe   = Vec(RegInit(B(0, 112 bits)), 6)
+    val cSynZPipe = Vec(RegInit(False), 6)
+    val cSumPipe  = Vec(RegInit(U(0, 23 bits)), 6)
+    val cSdcPipe  = Vec(RegInit(S(0, 28 bits)), 6)
+
+    val cFlip1D4   = RegInit(B(0, 112 bits))
+    val cSrD4      = RegInit(B(0, 112 bits))
+    val cSynZD4    = RegInit(False)
+    val cHitD4     = RegInit(False)
+    val cPos1D4    = RegInit(U(0, 7 bits))
+    val cPos2D4    = RegInit(U(0, 7 bits))
+    val cTauD4     = RegInit(U(0, 9 bits))
+    val cSumLlrD4  = RegInit(U(0, 23 bits))
+    val cSdcD4     = RegInit(S(0, 28 bits))
+
+    val cFlip2D5   = RegInit(B(0, 112 bits))
+    val cFlip1D5   = RegInit(B(0, 112 bits))
+    val cSrD5      = RegInit(B(0, 112 bits))
+    val cSynZD5    = RegInit(False)
+    val c1BitD5    = RegInit(False)
+    val c2BitD5    = RegInit(False)
+    val cPos1D5    = RegInit(U(0, 7 bits))
+    val cPos2D5    = RegInit(U(0, 7 bits))
+    val cTauD5     = RegInit(U(0, 9 bits))
+    val cSumLlrD5  = RegInit(U(0, 23 bits))
+    val cSdcD5     = RegInit(S(0, 28 bits))
+
+    val cTauD6     = RegInit(U(0, 9 bits))
+    val cSumLlrD6  = RegInit(U(0, 23 bits))
+    val cSdcD6     = RegInit(S(0, 28 bits))
+    val cCandOkD6  = RegInit(False)
+    val cErrD6     = RegInit(U(0, 2 bits))
+    val cPayD6     = RegInit(B(0, 112 bits))
+    val cPos1D6    = RegInit(U(0, 7 bits))
+    val cPos2D6    = RegInit(U(0, 7 bits))
   }
 
-  // Candidate Queue (16 entries in BOOT regs — typical burst has 1..3 valid CRC hits)
+  // 8-phase sliding state (sr112[112] ## lfsr[24] ## sumLlr[23] = 159b x 8) in distributed LUT-RAM
+  val phaseStateMem = Mem(Bits(159 bits), 8)
+  phaseStateMem.addAttribute("ram_style", "distributed")
+  phaseStateMem.addAttribute("ramstyle", "MLAB")
+
+  // Candidate Queue (16 entries x 217b) in distributed LUT-RAM (eliminates 3,472-FF 16-way crossbar)
   case class QueuedCand() extends Bundle {
     val tau        = UInt(9 bits)
     val payload112 = Bits(112 bits)
@@ -147,138 +213,199 @@ class Stage5Decoder(
   }
 
   val candQueueCount = RegInit(U(0, 5 bits)) // 0..16
-  val candQueue = new ClockingArea(bootCd) {
-    val entries = Vec(Reg(QueuedCand()), 16)
-    for (e <- entries) {
-      e.tau init 0; e.payload112 init 0; e.errBits init 0; e.pos1 init 0; e.pos2 init 0
-      e.sumLlr init 0; e.sdc init 0; e.df init 0; e.icao init 0
-    }
-  }
+  val candQueueMem   = Mem(QueuedCand(), 16)
+  candQueueMem.addAttribute("ram_style", "distributed")
+  candQueueMem.addAttribute("ramstyle", "MLAB")
 
-  // Valid pipeline for 2-cycle CrcCorrector lookup
-  val corrValD1 = RegInit(False)
-  val corrValD2 = RegInit(False)
-  // Delay pass2Done by 5 cycles so all Cycle-4 candidates finish pushing into candQueue
-  val p2DonePipe = RegInit(U(0, 5 bits))
+  // Registered write port directly in front of 217-bit candQueueMem (cuts 9.97 ns DPRAM.WD path!)
+  val candWrEnD6 = RegInit(False)
+  val candWrBoot = new ClockingArea(bootCd) {
+    val wrData = Reg(QueuedCand())
+    wrData.tau init 0; wrData.payload112 init 0; wrData.errBits init 0; wrData.pos1 init 0; wrData.pos2 init 0
+    wrData.sumLlr init 0; wrData.sdc init 0; wrData.df init 0; wrData.icao init 0
+  }
+  val candDoWr = candWrEnD6 && !clearAll && !io.jobStart && (candQueueCount < U(16, 5 bits))
+  candQueueMem.write(address = candQueueCount(3 downto 0), data = candWrBoot.wrData, enable = candDoWr)
+
+  // Valid pipeline for 1-cycle syn reg + 5-cycle CrcCorrector + 3-cycle flip1/flip2/mux split
+  val corrValPipe = RegInit(U(0, 9 bits)) // bit 0=synReg, bit 5=corrOut(flip1), bit 6=flip2, bit 7=candMux, bit 8=structChk
+  // Delay pass2Done by 17 cycles so all pipelined candidates finish pushing into candQueue
+  val p2DonePipe = RegInit(U(0, 17 bits))
 
   when(clearAll || io.jobStart) {
-    corrValD1  := False
-    corrValD2  := False
-    p2DonePipe := 0
+    corrValPipe := 0
+    p2DonePipe  := 0
   } otherwise {
-    p2DonePipe := (p2DonePipe(3 downto 0) ## io.pass2Done).asUInt
+    p2DonePipe := (p2DonePipe(15 downto 0) ## io.pass2Done).asUInt
   }
 
-  // Streaming CRC-24 update (Cycle 2)
-  val ph       = stBoot.idxD2(2 downto 0)
-  val cntCur   = stBoot.bitCnt(ph)
-  val srCur    = stBoot.sr112(ph)
-  val lfsrCur  = stBoot.lfsr(ph)
-  val sumCur   = stBoot.sumLlr(ph)
-  val bIn      = stBoot.bitD2
-  val lIn      = stBoot.llrD2
-  val lOut     = FixedPointOps.satUnsigned((mMem.io.rdData.abs >> 4), 16)
+  // Cycle 3 -> 4 -> 5: Split |m_old| -> satUnsigned(>>4) (cuts 7.91 ns stBoot_lOutD3!)
+  stBoot.mRdAbsD4 := mMem.io.rdData.abs
+  stBoot.lOutD5   := FixedPointOps.satUnsigned(stBoot.mRdAbsD4(stBoot.mRdAbsD4.getWidth - 1 downto 4), 16)
+
+  // Cycle 5 -> 6: Compute signed (lIn - lOut) & pre-read phaseStateMem + bitCnt/zero/full flags + eval range
+  val phD5      = stBoot.idxD5(2 downto 0)
+  stBoot.lDiffD6     := stBoot.llrD5.intoSInt - stBoot.lOutD5.intoSInt
+  stBoot.phaseWordD6 := phaseStateMem.readAsync(phD5)
+  stBoot.cntCurD6    := stBoot.bitCnt(phD5)
+  stBoot.cntIsZeroD6 := stBoot.bitCntIsZero(phD5)
+  stBoot.cntIsFullD6 := stBoot.bitCntIsFull(phD5)
+  stBoot.inEvalD6    := sValD5 && (stBoot.idxD5 >= U(889, 11 bits)) && (stBoot.idxD5 <= U(1144, 11 bits))
+
+  // Streaming CRC-24 & single-add LLR sum update (Cycle 6; uses registered phaseWordD6, cnt*D6, & lDiffD6)
+  val ph         = stBoot.idxD6(2 downto 0)
+  val phaseWord  = stBoot.phaseWordD6
+  val srCur      = phaseWord(158 downto 47)
+  val lfsrRaw    = phaseWord(46 downto 23)
+  val sumRaw     = phaseWord(22 downto 0).asUInt
+  val lfsrCur    = Mux(stBoot.cntIsZeroD6, B(0, 24 bits), lfsrRaw)
+  val sumCur     = Mux(stBoot.cntIsZeroD6, U(0, 23 bits), sumRaw)
+  val bIn        = stBoot.bitD6
+  val lIn        = stBoot.llrD6
 
   val nextSr   = (srCur(110 downto 0) ## bIn)
   val stepLfsr = crc24Step(lfsrCur, bIn)
-  val isFull   = cntCur === U(112, 7 bits)
+  val isFull   = stBoot.cntIsFullD6
   val bOut     = srCur(111)
   val nextLfsr = Mux(isFull && bOut, stepLfsr ^ B(RomGenerator.crc24C112, 24 bits), stepLfsr)
-  val nextSum  = Mux(isFull, (sumCur + lIn.resize(23 bits) - lOut.resize(23 bits)), (sumCur + lIn.resize(23 bits)))
+  val sumFull  = (sumCur.intoSInt + stBoot.lDiffD6.resize(24 bits)).asUInt(22 downto 0)
+  val sumGrow  = (sumCur + lIn.resize(23 bits))
+  val nextSum  = Mux(isFull, sumFull, sumGrow)
 
-  // Evaluate symmetric 256 alignments: tau = idxD2 - 888 in [1..256] <=> idxD2 in [889..1144]
-  val inEvalRange = sValD2 && (stBoot.idxD2 >= U(889, 11 bits)) && (stBoot.idxD2 <= U(1144, 11 bits))
-  val tauCur      = (stBoot.idxD2 - U(888, 11 bits)).resize(9 bits)
+  // Direct registered write port -> phaseStateMem (8 cycles between same ph => 0 RAW hazard; cuts 10 paths 8.31 -> 2.5 ns!)
+  val phaseWrEn = !io.jobStart && !clearAll && sValD6
+  val phaseWrEnR = RegNext(phaseWrEn, init = False)
+  val phaseWrBoot = new ClockingArea(bootCd) {
+    val wrAddr = RegNext(ph, init = U(0, 3 bits))
+    val wrData = RegNext(nextSr ## nextLfsr ## nextSum.asBits, init = B(0, 159 bits))
+  }
+  phaseStateMem.write(address = phaseWrBoot.wrAddr, data = phaseWrBoot.wrData, enable = phaseWrEnR)
 
-  corrector.io.inValid  := inEvalRange
-  corrector.io.syndrome := nextLfsr
+  // Evaluate symmetric 256 alignments: tau = idxD6 - 888 in [1..256] (pre-registered inEvalD6 cuts 8.32 ns!)
+  val inEvalRange = sValD6 && stBoot.inEvalD6
+  val tauCur      = (stBoot.idxD6 - U(888, 11 bits)).resize(9 bits)
+
+  // Registered inputs into 5-cycle CrcCorrector
+  corrector.io.inValid  := corrValPipe(0)
+  corrector.io.syndrome := stBoot.cSynIn
 
   when(io.jobStart) {
     stBoot.jobDisp := io.jobDispatch
     candQueueCount := 0
     for (p <- 0 until 8) {
-      stBoot.lfsr(p)   := B(0, 24 bits)
-      stBoot.sr112(p)  := B(0, 112 bits)
-      stBoot.sumLlr(p) := U(0, 23 bits)
-      stBoot.bitCnt(p) := U(0, 7 bits)
+      stBoot.bitCnt(p)       := U(0, 7 bits) // Only 72 FFs reset on jobStart
+      stBoot.bitCntIsZero(p) := True
+      stBoot.bitCntIsFull(p) := False
     }
   } elsewhen (clearAll) {
     candQueueCount := 0
   } otherwise {
-    when(sValD2) {
-      stBoot.sr112(ph)  := nextSr
-      stBoot.lfsr(ph)   := nextLfsr
-      stBoot.sumLlr(ph) := nextSum
-      when(!isFull) {
-        stBoot.bitCnt(ph) := cntCur + 1
-      }
+    when(sValD6 && !isFull) {
+      stBoot.bitCnt(ph)       := stBoot.cntCurD6 + 1
+      stBoot.bitCntIsZero(ph) := False
+      stBoot.bitCntIsFull(ph) := (stBoot.cntCurD6 === U(111, 7 bits))
     }
 
-    corrValD1        := inEvalRange
-    corrValD2        := corrValD1
-    stBoot.cTauD1    := tauCur; stBoot.cTauD2 := stBoot.cTauD1
-    stBoot.cSrD1     := nextSr; stBoot.cSrD2 := stBoot.cSrD1
-    stBoot.cSynZD1   := !nextLfsr.orR; stBoot.cSynZD2 := stBoot.cSynZD1
-    stBoot.cSumLlrD1 := nextSum; stBoot.cSumLlrD2 := stBoot.cSumLlrD1
-    stBoot.cSdcD1    := stBoot.sdcD2; stBoot.cSdcD2 := stBoot.cSdcD1
+    corrValPipe := (corrValPipe(7 downto 0) ## inEvalRange).asUInt
+    stBoot.cSynIn       := nextLfsr
+    stBoot.cTauPipe(0)  := tauCur
+    stBoot.cSrPipe(0)   := nextSr
+    stBoot.cSynZPipe(0) := False // Computed 1 cycle later from registered cSynIn into cSynZPipe(1)
+    stBoot.cSumPipe(0)  := nextSum
+    stBoot.cSdcPipe(0)  := stBoot.sdcD6
+    stBoot.cSynZPipe(1) := !stBoot.cSynIn.orR
+    for (k <- 1 until 6) {
+      stBoot.cTauPipe(k)  := stBoot.cTauPipe(k - 1)
+      stBoot.cSrPipe(k)   := stBoot.cSrPipe(k - 1)
+      if (k >= 2) stBoot.cSynZPipe(k) := stBoot.cSynZPipe(k - 1)
+      stBoot.cSumPipe(k)  := stBoot.cSumPipe(k - 1)
+      stBoot.cSdcPipe(k)  := stBoot.cSdcPipe(k - 1)
+    }
 
-    // Cycle 4: Check CrcCorrector output + DF17/DF18 structural validity -> enqueue candidate
-    when(corrValD2) {
-      val synZero   = stBoot.cSynZD2
-      val is1BitHit = corrector.io.hit && (corrector.io.pos2 === U(RomGenerator.EmptyPos, 7 bits))
-      val is2BitHit = corrector.io.hit && (corrector.io.pos2 =/= U(RomGenerator.EmptyPos, 7 bits))
+    // Cycle 10 (corrValPipe(5)): Apply first bit flip (pos1) on registered corrector.io.pos1
+    stBoot.cFlip1D4  := flipBit112(stBoot.cSrPipe(5), corrector.io.pos1)
+    stBoot.cSrD4     := stBoot.cSrPipe(5)
+    stBoot.cSynZD4   := stBoot.cSynZPipe(5)
+    stBoot.cHitD4    := corrector.io.hit
+    stBoot.cPos1D4   := corrector.io.pos1
+    stBoot.cPos2D4   := corrector.io.pos2
+    stBoot.cTauD4    := stBoot.cTauPipe(5)
+    stBoot.cSumLlrD4 := stBoot.cSumPipe(5)
+    stBoot.cSdcD4    := stBoot.cSdcPipe(5)
 
-      val flip1     = flipBit112(stBoot.cSrD2, corrector.io.pos1)
-      val flip2     = flipBit112(flip1, corrector.io.pos2)
+    // Cycle 11 (corrValPipe(6)): Apply second bit flip (pos2) purely into cFlip2D5 (splits flip2 from 4-way MUX!)
+    stBoot.cFlip2D5  := flipBit112(stBoot.cFlip1D4, stBoot.cPos2D4)
+    stBoot.cFlip1D5  := stBoot.cFlip1D4
+    stBoot.cSrD5     := stBoot.cSrD4
+    stBoot.cSynZD5   := stBoot.cSynZD4
+    stBoot.c1BitD5   := stBoot.cHitD4 && (stBoot.cPos2D4 === U(RomGenerator.EmptyPos, 7 bits))
+    stBoot.c2BitD5   := stBoot.cHitD4 && (stBoot.cPos2D4 =/= U(RomGenerator.EmptyPos, 7 bits))
+    stBoot.cPos1D5   := stBoot.cPos1D4
+    stBoot.cPos2D5   := stBoot.cPos2D4
+    stBoot.cTauD5    := stBoot.cTauD4
+    stBoot.cSumLlrD5 := stBoot.cSumLlrD4
+    stBoot.cSdcD5    := stBoot.cSdcD4
 
-      val candOk   = Bool()
-      val errBits  = UInt(2 bits)
-      val fixedPay = Bits(112 bits)
-      when(synZero) {
-        candOk   := True
-        errBits  := U(0, 2 bits)
-        fixedPay := stBoot.cSrD2
-      } elsewhen (is1BitHit && io.csr.enable1BitCrc) {
-        candOk   := True
-        errBits  := U(1, 2 bits)
-        fixedPay := flip1
-      } elsewhen (is2BitHit && io.csr.enable2BitCrc) {
-        candOk   := True
-        errBits  := U(2, 2 bits)
-        fixedPay := flip2
-      } otherwise {
-        candOk   := False
-        errBits  := U(0, 2 bits)
-        fixedPay := stBoot.cSrD2
-      }
+    // Cycle 12 (corrValPipe(7)): Pure 4-way candidate payload select
+    val candOk   = Bool()
+    val errBits  = UInt(2 bits)
+    val fixedPay = Bits(112 bits)
+    when(stBoot.cSynZD5) {
+      candOk   := True
+      errBits  := U(0, 2 bits)
+      fixedPay := stBoot.cSrD5
+    } elsewhen (stBoot.c1BitD5 && io.csr.enable1BitCrc) {
+      candOk   := True
+      errBits  := U(1, 2 bits)
+      fixedPay := stBoot.cFlip1D5
+    } elsewhen (stBoot.c2BitD5 && io.csr.enable2BitCrc) {
+      candOk   := True
+      errBits  := U(2, 2 bits)
+      fixedPay := stBoot.cFlip2D5
+    } otherwise {
+      candOk   := False
+      errBits  := U(0, 2 bits)
+      fixedPay := stBoot.cSrD5
+    }
 
-      val (structOk, dfVal, icaoVal) = isValidDf17Df18(fixedPay)
-      when(candOk && structOk && (candQueueCount < U(16, 5 bits))) {
-        val slot = candQueue.entries(candQueueCount(3 downto 0))
-        slot.tau        := stBoot.cTauD2
-        slot.payload112 := fixedPay
-        slot.errBits    := errBits
-        slot.pos1       := corrector.io.pos1
-        slot.pos2       := corrector.io.pos2
-        slot.sumLlr     := stBoot.cSumLlrD2
-        slot.sdc        := stBoot.cSdcD2
-        slot.df         := dfVal
-        slot.icao       := icaoVal
-        candQueueCount  := candQueueCount + 1
-      }
+    stBoot.cCandOkD6 := candOk
+    stBoot.cErrD6    := errBits
+    stBoot.cPayD6    := fixedPay
+    stBoot.cTauD6    := stBoot.cTauD5
+    stBoot.cPos1D6   := stBoot.cPos1D5
+    stBoot.cPos2D6   := stBoot.cPos2D5
+    stBoot.cSumLlrD6 := stBoot.cSumLlrD5
+    stBoot.cSdcD6    := stBoot.cSdcD5
+
+    // Cycle 14: Advance candQueueCount on direct registered write
+    when(candDoWr) {
+      candQueueCount := candQueueCount + 1
     }
   }
+
+  // Unconditional datapath capture for candWrEnD6 & candWrBoot.wrData (eliminates jobStart/clearAll cone; cuts 8.11/8.00 ns!)
+  val (structOkUncond, dfValUncond, icaoValUncond) = isValidDf17Df18(stBoot.cPayD6)
+  candWrEnD6                   := corrValPipe(8) && stBoot.cCandOkD6 && structOkUncond
+  candWrBoot.wrData.tau        := stBoot.cTauD6
+  candWrBoot.wrData.payload112 := stBoot.cPayD6
+  candWrBoot.wrData.errBits    := stBoot.cErrD6
+  candWrBoot.wrData.pos1       := stBoot.cPos1D6
+  candWrBoot.wrData.pos2       := stBoot.cPos2D6
+  candWrBoot.wrData.sumLlr     := stBoot.cSumLlrD6
+  candWrBoot.wrData.sdc        := stBoot.cSdcD6
+  candWrBoot.wrData.df         := dfValUncond
+  candWrBoot.wrData.icao       := icaoValUncond
 
   // =========================================================================
   // 3. Post-Pass-2 Validation, Soft Gate, ICAO Cache, Correlation, TOA & C/N0 FSM
   // =========================================================================
-  // Duplicate-suppression circular buffer (8 recent emissions)
+  // Duplicate-suppression circular table (8 x 160b in distributed LUT-RAM; eliminates 1,280-FF crossbar)
   val dupValid = Vec(RegInit(False), 8)
   val dupWrPtr = RegInit(U(0, 3 bits))
-  val dupBoot = new ClockingArea(bootCd) {
-    val toa = Vec(RegInit(U(0, 48 bits)), 8)
-    val pay = Vec(RegInit(B(0, 112 bits)), 8)
-  }
+  val dupMem   = Mem(Bits(160 bits), 8)
+  dupMem.addAttribute("ram_style", "distributed")
+  dupMem.addAttribute("ramstyle", "MLAB")
+  val dupWrEn  = False
 
   // ICAO cache clear counter (clears 512 entries on startup / softReset so no stale valid bits exist)
   val icaoInitDone = RegInit(False)
@@ -291,25 +418,38 @@ class Stage5Decoder(
     curCand.tau init 0; curCand.payload112 init 0; curCand.errBits init 0; curCand.pos1 init 0; curCand.pos2 init 0
     curCand.sumLlr init 0; curCand.sdc init 0; curCand.df init 0; curCand.icao init 0
 
-    // Soft gate 0-DSP shift-add multiply & LLR reads
+    // Soft gate 0-DSP shift-add multiply & pipelined LLR reads
     val sgStep      = RegInit(U(0, 4 bits))
     val sgThresh    = RegInit(U(0, 24 bits))
+    val sgAbsReg    = RegInit(U(0, 21 bits))
     val sgLlr1      = RegInit(U(0, 16 bits))
     val sgLlr2      = RegInit(U(0, 16 bits))
+    val sgRej1R     = RegInit(False)
+    val sgRej2R     = RegInit(False)
 
-    // ICAO check result for current candidate
+    // ICAO check result for current candidate (2 separate way-hit FFs cut 7.98 ns curIcaoHit!)
+    val curIcaoHit0 = RegInit(False)
+    val curIcaoHit1 = RegInit(False)
     val curIcaoHit  = RegInit(False)
 
-    // 112-bit coherent correlation engine
-    val corrBaseTau = RegInit(U(0, 9 bits))
-    val corrBitIdx  = RegInit(U(0, 7 bits))
-    val corrAcc     = RegInit(S(0, 28 bits))
-    val corrMode    = RegInit(U(0, 2 bits)) // 0=cand R(tau), 1=win R(tau-1), 2=win R(tau+1)
+    // 112-bit coherent correlation engine (1-bit FF corrAccEnR/corrAccClrR cut 9.06 ns CE/LSR!)
+    val corrBaseTau  = RegInit(U(0, 9 bits))
+    val corrBitIdx   = RegInit(U(0, 7 bits))
+    val corrAcc      = RegInit(S(0, 28 bits))
+    val corrAccEnR   = RegInit(False)
+    val corrAccClrR  = RegInit(False)
+    val corrMode     = RegInit(U(0, 2 bits)) // 0=cand R(tau), 1=win R(tau-1), 2=win R(tau+1)
+    val corrShiftPay = RegInit(B(0, 112 bits))
 
-    // Best winner state
-    val hasWinner   = RegInit(False)
-    val shiftAmbig  = RegInit(False)
-    val winCand     = Reg(QueuedCand())
+    // Best winner state & pipelined compare flags (corrGtWinR separates 28b cmp from errBits logic; cuts 8.10 ns!)
+    val hasWinner    = RegInit(False)
+    val shiftAmbig   = RegInit(False)
+    val corrPosR     = RegInit(False)
+    val corrGtWinR   = RegInit(False)
+    val corrErrLtR   = RegInit(False)
+    val corrErrEqR   = RegInit(False)
+    val corrDiffPayR = RegInit(False)
+    val winCand      = Reg(QueuedCand())
     winCand.tau init 0; winCand.payload112 init 0; winCand.errBits init 0; winCand.pos1 init 0; winCand.pos2 init 0
     winCand.sumLlr init 0; winCand.sdc init 0; winCand.df init 0; winCand.icao init 0
     val winIcaoHit  = RegInit(False)
@@ -317,15 +457,70 @@ class Stage5Decoder(
     val winRm       = RegInit(S(0, 28 bits))
     val winRp       = RegInit(S(0, 28 bits))
 
-    // Subsample TOA & final output
-    val toaNeg      = RegInit(False)
-    val toaInt      = RegInit(U(0, 48 bits))
+    // Subsample TOA, pipelined 0-DSP C/N0, & final output
+    val toaNumS      = RegInit(S(0, 31 bits))
+    val toaSumMp     = RegInit(S(0, 31 bits))
+    val toaDenS      = RegInit(S(0, 31 bits))
+    val toaNeg       = RegInit(False)
+    val toaDenNonNeg = RegInit(True)
+    val toaNumAbs    = RegInit(U(0, 31 bits))
+    val toaDenAbs    = RegInit(U(1, 31 bits))
+    val toaInt       = RegInit(U(0, 48 bits))
+    val toaIntM1     = RegInit(U(0, 48 bits))
+    val toaIntZero   = RegInit(False)
+    val toaRawQ16    = RegInit(U(0, 16 bits))
+
+    // Sequential 8-entry duplicate suppression regs (pipelined read -> diff -> pack -> test -> step)
+    val dupScanIdx    = RegInit(U(0, 3 bits))
+    val dupEntryVal   = RegInit(False)
+    val dupEntryToa   = RegInit(U(0, 48 bits))
+    val dupEntryPay   = RegInit(B(0, 112 bits))
+    val dupDiffA      = RegInit(U(0, 48 bits))
+    val dupDiffB      = RegInit(U(0, 48 bits))
+    val dupGe         = RegInit(False)
+    val dupEntryDtLo  = RegInit(U(0, 16 bits))
+    val dupEntryHiZ   = RegInit(False)
+    val dupWithin128  = RegInit(False)
+    val dupHitR       = RegInit(False)
+    val dupPayEq      = RegInit(False)
+
+    // Registered ICAO cache writeback regs (direct FF -> DP16KD.DIA)
+    val icaoWrAddrR  = RegInit(U(0, icaoSetW bits))
+    val icaoWrDataR  = RegInit(B(0, 36 bits))
+    val icaoUpdRaw   = RegInit(B(0, 36 bits))
+    val icaoUpdHit0  = RegInit(False)
+    val icaoUpdHit1  = RegInit(False)
+
+    val freqSum33    = RegInit(S(0, 33 bits))
+    val cn0SAbs      = RegInit(U(1, 28 bits))
+    val cn0SLz       = RegInit(U(27, 5 bits))
+    val cn0NormReg   = RegInit(U(0, 28 bits))
+    val cn0K         = RegInit(U(0, 8 bits))
+    val cn0Y0        = RegInit(U(0, 13 bits))
+    val cn0Diff      = RegInit(U(0, 9 bits))
+    val cn0Sub       = RegInit(U(0, 8 bits))
+    val cn0MulLo     = RegInit(U(0, 17 bits))
+    val cn0MulHi     = RegInit(U(0, 17 bits))
+    val cn0Frac12    = RegInit(U(0, 14 bits))
+    val cn0Log2S     = RegInit(S(0, 16 bits))
+    val cn0Log2Diff  = RegInit(S(0, 16 bits))
+    val cn0DbProdA   = RegInit(S(0, 33 bits))
+    val cn0DbProdB   = RegInit(S(0, 33 bits))
+    val cn0DbProd    = RegInit(S(0, 33 bits))
+    val cn0SnrRnd    = RegInit(S(0, 20 bits))
+    val cn0SnrDb     = RegInit(S(0, 16 bits))
+
     val outCand     = Reg(Stage5Candidate())
     outCand.payload112 init 0; outCand.df init 0; outCand.errBits init 0; outCand.icaoHit init False
     outCand.shiftAmbig init False; outCand.toaUq48_16 init 0; outCand.freqNormQ1_31 init 0; outCand.cn0DbHzQ8_8 init 0
   }
 
   // Default memory port controls (muxed cleanly between Pass-2 streaming and Post-Pass-2 FSM)
+  dupMem.write(
+    address = dupWrPtr,
+    data = postBoot.toaInt.asBits ## postBoot.winCand.payload112,
+    enable = dupWrEn,
+  )
   val postRdEn   = False
   val postRdAddr = U(0, 11 bits)
 
@@ -335,8 +530,13 @@ class Stage5Decoder(
 
   val pass2RdEn   = io.mfValid && (io.mfIdx >= U(896, 11 bits))
   val pass2RdAddr = (io.mfIdx - U(896, 11 bits))
-  mMem.io.rdEn   := Mux(pass2RdEn, True, postRdEn)
-  mMem.io.rdAddr := Mux(pass2RdEn, pass2RdAddr, postRdAddr)
+  // Direct registered mMem read port (eliminates 13 failing mMem.ADB* paths: 8.89 ns -> ~3 ns!)
+  val mRdEnR   = RegNext(Mux(pass2RdEn, True, postRdEn), init = False)
+  val mRdAddrR = new ClockingArea(bootCd) {
+    val r = RegNext(Mux(pass2RdEn, pass2RdAddr, postRdAddr), init = U(0, 11 bits))
+  }.r
+  mMem.io.rdEn   := mRdEnR
+  mMem.io.rdAddr := mRdAddrR
 
   val icaoRdEn   = False
   val icaoRdAddr = U(0, icaoSetW bits)
@@ -344,11 +544,21 @@ class Stage5Decoder(
   val icaoWrAddr = U(0, icaoSetW bits)
   val icaoWrData = B(0, 36 bits)
 
-  icaoCacheMem.io.rdEn   := icaoRdEn
-  icaoCacheMem.io.rdAddr := icaoRdAddr
-  icaoCacheMem.io.wrEn   := Mux(!icaoInitDone, True, icaoWrEn)
-  icaoCacheMem.io.wrAddr := Mux(!icaoInitDone, icaoClearIdx, icaoWrAddr)
-  icaoCacheMem.io.wrData := Mux(!icaoInitDone, B(0, 36 bits), icaoWrData)
+  // Local registered CSR mirror + direct registered read/write ports on icaoCacheMem (cuts 8.11 ns ADB10!)
+  val csrEnableIcaoR = RegNext(io.csr.enableIcaoCache, init = True)
+  val icaoRdEnR      = RegNext(icaoRdEn, init = False)
+  val icaoWrEnMuxR   = RegNext(Mux(!icaoInitDone, True, icaoWrEn), init = False)
+  val icaoPortBoot = new ClockingArea(bootCd) {
+    val rdAddr = RegNext(icaoRdAddr, init = U(0, icaoSetW bits))
+    val wrAddr = RegNext(Mux(!icaoInitDone, icaoClearIdx, icaoWrAddr), init = U(0, icaoSetW bits))
+    val wrData = RegNext(Mux(!icaoInitDone, B(0, 36 bits), icaoWrData), init = B(0, 36 bits))
+  }
+
+  icaoCacheMem.io.rdEn   := icaoRdEnR
+  icaoCacheMem.io.rdAddr := icaoPortBoot.rdAddr
+  icaoCacheMem.io.wrEn   := icaoWrEnMuxR
+  icaoCacheMem.io.wrAddr := icaoPortBoot.wrAddr
+  icaoCacheMem.io.wrData := icaoPortBoot.wrData
 
   when(io.csr.softReset) {
     icaoInitDone := False
@@ -367,28 +577,77 @@ class Stage5Decoder(
   io.candOut.valid   := False
   io.candOut.payload := postBoot.outCand
 
-  // Post-Pass-2 State Machine
+  // Dedicated 1-bit-FF-gated correlation accumulator & shifter (eliminates corrBitIdx>=3 & 5-state CE/LSR tree!)
+  postBoot.corrAccClrR := False
+  when(clearAll) {
+    postBoot.corrAccEnR := False
+  } elsewhen (postBoot.corrAccClrR) {
+    postBoot.corrAcc := 0
+  } elsewhen (postBoot.corrAccEnR) {
+    val accBit = postBoot.corrShiftPay(111)
+    val mExt   = mMem.io.rdData.resize(28 bits)
+    postBoot.corrAcc      := Mux(accBit, postBoot.corrAcc + mExt, postBoot.corrAcc - mExt)
+    postBoot.corrShiftPay := postBoot.corrShiftPay(110 downto 0) ## False
+  }
+
+  // Post-Pass-2 State Machine (pipelined TOA & 0-DSP C/N0 for 128+ MHz closure)
+  val cn0LutY0Vec   = Vec(FixedPointOps.pwlLog2Lut.take(16).map(v => U(v, 13 bits)))
+  val cn0LutDiffVec = Vec((0 until 16).map(i => U(FixedPointOps.pwlLog2Lut(i + 1) - FixedPointOps.pwlLog2Lut(i), 9 bits)))
+
   val postFsm = new StateMachine {
+    setEncoding(binaryOneHot)
     val sIdle          = new State with EntryPoint
     val sNextCand      = new State
+    val sNextCandDec   = new State
     val sSoftGate      = new State
+    val sSoftGateDec   = new State
     val sIcaoRead      = new State
     val sIcaoWait1     = new State
-    val sIcaoCheck     = new State
+    val sIcaoWait2     = new State
+    val sIcaoTag       = new State
+    val sIcaoDec       = new State
+    val sCorrStart     = new State
     val sCorrRun       = new State
     val sCorrDrain1    = new State
     val sCorrDrain2    = new State
+    val sCorrDrain3    = new State
     val sCorrFinish    = new State
-    val sToaSetup      = new State
+    val sCorrCommit    = new State
+    val sToaSetup1a    = new State
+    val sToaSetup1b    = new State
+    val sToaSetup1c    = new State
+    val sToaSetup2     = new State
     val sToaWait       = new State
-    val sDupCheck      = new State
+    val sToaFinish     = new State
+    val sDupInit       = new State
+    val sDupRead       = new State
+    val sDupDiff       = new State
+    val sDupPack       = new State
+    val sDupTest       = new State
+    val sDupStep       = new State
+    val sDupRecord     = new State
+    val sCn0Step0      = new State
+    val sCn0Step1a     = new State
+    val sCn0Step1b     = new State
+    val sCn0Step2a     = new State
+    val sCn0Step2b     = new State
+    val sCn0Step2c     = new State
+    val sCn0Step2d     = new State
+    val sCn0Step3a     = new State
+    val sCn0Step3b     = new State
+    val sCn0Step4a1    = new State
+    val sCn0Step4a2    = new State
+    val sCn0Step4b     = new State
     val sIcaoUpdRead   = new State
     val sIcaoUpdWait1  = new State
+    val sIcaoUpdWait2  = new State
+    val sIcaoUpdCalc1  = new State
+    val sIcaoUpdCalc2  = new State
     val sIcaoUpdWrite  = new State
     val sEmit          = new State
 
     sIdle.whenIsActive {
-      when(p2DonePipe(4) && (candQueueCount > 0)) {
+      when(p2DonePipe(16) && (candQueueCount > 0)) {
         postBoot.qIdx       := 0
         postBoot.hasWinner  := False
         postBoot.shiftAmbig := False
@@ -397,35 +656,38 @@ class Stage5Decoder(
     }
 
     sNextCand.whenIsActive {
+      // Unconditional candQueueMem read eliminates qIdx>=candQueueCount from 217-bit curCand.CE (cuts 7.88 ns!)
+      postBoot.curCand := candQueueMem.readAsync(postBoot.qIdx(3 downto 0))
       when(postBoot.qIdx >= candQueueCount) {
         when(postBoot.hasWinner) {
-          // Compute R(winTau - 1) then R(winTau + 1)
-          postBoot.corrMode    := U(1, 2 bits)
-          postBoot.corrBaseTau := (postBoot.winCand.tau - U(1, 9 bits))
-          postBoot.corrBitIdx  := 0
-          postBoot.corrAcc     := 0
-          goto(sCorrRun)
+          // Compute R(winTau - 1) then R(winTau + 1) via unconditional sCorrStart trampoline
+          postBoot.corrMode := U(1, 2 bits)
+          goto(sCorrStart)
         } otherwise {
           goto(sIdle)
         }
       } otherwise {
-        val c = candQueue.entries(postBoot.qIdx(3 downto 0))
-        postBoot.curCand := c
-        postBoot.qIdx    := postBoot.qIdx + 1
-        when((c.errBits === U(2, 2 bits)) && io.csr.enableSoftGate) {
-          postBoot.sgStep   := 0
-          postBoot.sgThresh := 0
-          goto(sSoftGate)
-        } otherwise {
-          goto(sIcaoRead)
-        }
+        postBoot.qIdx := postBoot.qIdx + 1
+        goto(sNextCandDec)
+      }
+    }
+
+    sNextCandDec.whenIsActive {
+      // Set corrMode=0 unconditionally here (eliminates CSR/ICAO logic from corrMode.LSR; cuts 8.11 ns!)
+      postBoot.corrMode := U(0, 2 bits)
+      when((postBoot.curCand.errBits === U(2, 2 bits)) && io.csr.enableSoftGate) {
+        postBoot.sgStep   := 0
+        postBoot.sgThresh := 0
+        goto(sSoftGate)
+      } otherwise {
+        goto(sIcaoRead)
       }
     }
 
     // Soft-magnitude gate (8 cycles: computes softGateCoeff * (sumLlr >> 7) + reads pos1 & pos2 LLRs)
     sSoftGate.whenIsActive {
       val step       = postBoot.sgStep
-      val meanApprox = (postBoot.curCand.sumLlr >> 7).resize(16 bits)
+      val meanApprox = postBoot.curCand.sumLlr(postBoot.curCand.sumLlr.getWidth - 1 downto 7).resize(16 bits)
       // 0-DSP 8-cycle shift-add multiply: softGateCoeff(8b) * meanApprox(16b)
       when(step < U(8, 4 bits)) {
         val bitIdx = step(2 downto 0)
@@ -433,7 +695,7 @@ class Stage5Decoder(
           postBoot.sgThresh := postBoot.sgThresh + (meanApprox.resize(24 bits) |<< bitIdx)
         }
       }
-      // Overlap 2 mMem reads at step 0 (pos1) and step 1 (pos2) -> rdData valid at step 2 and step 3!
+      // Overlap 2 mMem reads at step 0 (pos1) and step 1 (pos2) -> 3-cyc mMem rdData valid at step 3 & step 4!
       when(step === U(0, 4 bits)) {
         postRdEn   := True
         postRdAddr := (postBoot.curCand.tau.resize(11 bits) + (postBoot.curCand.pos1.resize(11 bits) |<< 3))
@@ -441,75 +703,103 @@ class Stage5Decoder(
         postRdEn   := True
         postRdAddr := (postBoot.curCand.tau.resize(11 bits) + (postBoot.curCand.pos2.resize(11 bits) |<< 3))
       }
-      when(step === U(2, 4 bits)) {
-        postBoot.sgLlr1 := FixedPointOps.satUnsigned((mMem.io.rdData.abs >> 4), 16)
-      } elsewhen (step === U(3, 4 bits)) {
-        postBoot.sgLlr2 := FixedPointOps.satUnsigned((mMem.io.rdData.abs >> 4), 16)
+      // Pipelined |m| -> satUnsigned(>>4): sgAbsReg valid at step 4 & step 5
+      postBoot.sgAbsReg := mMem.io.rdData.abs
+      when(step === U(4, 4 bits)) {
+        postBoot.sgLlr1 := FixedPointOps.satUnsigned(postBoot.sgAbsReg(20 downto 4), 16)
+      } elsewhen (step === U(5, 4 bits)) {
+        postBoot.sgLlr2 := FixedPointOps.satUnsigned(postBoot.sgAbsReg(20 downto 4), 16)
       }
 
       when(step === U(8, 4 bits)) {
         val l1x128 = (postBoot.sgLlr1.resize(24 bits) |<< 7)
         val l2x128 = (postBoot.sgLlr2.resize(24 bits) |<< 7)
-        when((l1x128 >= postBoot.sgThresh) || (l2x128 >= postBoot.sgThresh)) {
-          goto(sNextCand) // Rejected by soft gate!
-        } otherwise {
-          goto(sIcaoRead)
-        }
+        postBoot.sgRej1R := (l1x128 >= postBoot.sgThresh)
+        postBoot.sgRej2R := (l2x128 >= postBoot.sgThresh)
+        goto(sSoftGateDec)
       } otherwise {
         postBoot.sgStep := step + 1
       }
     }
 
+    sSoftGateDec.whenIsActive {
+      when(postBoot.sgRej1R || postBoot.sgRej2R) {
+        goto(sNextCand) // Rejected by soft gate!
+      } otherwise {
+        goto(sIcaoRead)
+      }
+    }
+
     sIcaoRead.whenIsActive {
-      when(io.csr.enableIcaoCache && icaoInitDone) {
+      when(csrEnableIcaoR && icaoInitDone) {
         icaoRdEn   := True
         icaoRdAddr := postBoot.curCand.icao(icaoSetW - 1 downto 0).asUInt
         goto(sIcaoWait1)
       } otherwise {
+        postBoot.curIcaoHit0 := False
+        postBoot.curIcaoHit1 := False
         postBoot.curIcaoHit  := False
-        postBoot.corrMode    := U(0, 2 bits)
-        postBoot.corrBaseTau := postBoot.curCand.tau
-        postBoot.corrBitIdx  := 0
-        postBoot.corrAcc     := 0
-        goto(sCorrRun)
+        goto(sCorrStart)
       }
     }
 
     sIcaoWait1.whenIsActive {
-      goto(sIcaoCheck)
+      goto(sIcaoWait2)
     }
 
-    sIcaoCheck.whenIsActive {
-      val raw  = icaoCacheMem.io.rdData
-      val tag  = postBoot.curCand.icao(23 downto icaoSetW)
-      val hit0 = raw(15) && (raw(14 downto 0) === tag)
-      val hit1 = raw(31) && (raw(30 downto 16) === tag)
-      val hit  = hit0 || hit1
-      postBoot.curIcaoHit := hit
+    sIcaoWait2.whenIsActive {
+      goto(sIcaoTag)
+    }
 
-      val reject2Bit = (postBoot.curCand.errBits >= U(2, 2 bits)) && io.csr.requireIcaoHit2Bit && !hit
+    sIcaoTag.whenIsActive {
+      val raw = icaoCacheMem.io.rdData
+      val tag = postBoot.curCand.icao(23 downto icaoSetW)
+      postBoot.curIcaoHit0 := raw(15) && (raw(14 downto 0) === tag)
+      postBoot.curIcaoHit1 := raw(31) && (raw(30 downto 16) === tag)
+      goto(sIcaoDec)
+    }
+
+    sIcaoDec.whenIsActive {
+      val hitAny     = postBoot.curIcaoHit0 || postBoot.curIcaoHit1
+      val reject2Bit = (postBoot.curCand.errBits >= U(2, 2 bits)) && io.csr.requireIcaoHit2Bit && !hitAny
+      postBoot.curIcaoHit := hitAny
       when(reject2Bit) {
         goto(sNextCand)
       } otherwise {
-        postBoot.corrMode    := U(0, 2 bits)
-        postBoot.corrBaseTau := postBoot.curCand.tau
-        postBoot.corrBitIdx  := 0
-        postBoot.corrAcc     := 0
-        goto(sCorrRun)
+        goto(sCorrStart)
       }
     }
 
-    // 112-bit 0-mult coherent correlation engine (2-cycle mMem read pipeline)
+    // Unconditional 1-cycle trampoline loading corr* regs from 1-hot state FF
+    sCorrStart.whenIsActive {
+      switch(postBoot.corrMode) {
+        is(U(0, 2 bits)) {
+          postBoot.corrBaseTau  := postBoot.curCand.tau
+          postBoot.corrShiftPay := postBoot.curCand.payload112
+        }
+        is(U(1, 2 bits)) {
+          postBoot.corrBaseTau  := (postBoot.winCand.tau - U(1, 9 bits))
+          postBoot.corrShiftPay := postBoot.winCand.payload112
+        }
+        default {
+          postBoot.corrBaseTau  := (postBoot.winCand.tau + U(1, 9 bits))
+          postBoot.corrShiftPay := postBoot.winCand.payload112
+        }
+      }
+      postBoot.corrBitIdx  := 0
+      postBoot.corrAccClrR := True
+      postBoot.corrAccEnR  := False
+      goto(sCorrRun)
+    }
+
+    // 112-bit 0-mult coherent correlation engine (3-cycle registered mMem read + 1-bit FF corrAccEnR)
     sCorrRun.whenIsActive {
       val i = postBoot.corrBitIdx
       postRdEn   := True
       postRdAddr := (postBoot.corrBaseTau.resize(11 bits) + (i.resize(11 bits) |<< 3))
 
-      val activePay = Mux(postBoot.corrMode === U(0, 2 bits), postBoot.curCand.payload112, postBoot.winCand.payload112)
-      when(i >= U(2, 7 bits)) {
-        val accBit = activePay(U(111, 7 bits) - (i - U(2, 7 bits)))
-        val mExt   = mMem.io.rdData.resize(28 bits)
-        postBoot.corrAcc := postBoot.corrAcc + Mux(accBit, mExt, -mExt)
+      when(i === U(2, 7 bits)) {
+        postBoot.corrAccEnR := True
       }
 
       when(i === U(111, 7 bits)) {
@@ -520,131 +810,264 @@ class Stage5Decoder(
     }
 
     sCorrDrain1.whenIsActive {
-      val activePay = Mux(postBoot.corrMode === U(0, 2 bits), postBoot.curCand.payload112, postBoot.winCand.payload112)
-      val accBit    = activePay(1) // bit pos 110 -> bit index 1
-      val mExt      = mMem.io.rdData.resize(28 bits)
-      postBoot.corrAcc := postBoot.corrAcc + Mux(accBit, mExt, -mExt)
       goto(sCorrDrain2)
     }
 
     sCorrDrain2.whenIsActive {
-      val activePay = Mux(postBoot.corrMode === U(0, 2 bits), postBoot.curCand.payload112, postBoot.winCand.payload112)
-      val accBit    = activePay(0) // bit pos 111 -> bit index 0
-      val mExt      = mMem.io.rdData.resize(28 bits)
-      postBoot.corrAcc := postBoot.corrAcc + Mux(accBit, mExt, -mExt)
+      goto(sCorrDrain3)
+    }
+
+    sCorrDrain3.whenIsActive {
+      postBoot.corrAccEnR := False
       goto(sCorrFinish)
     }
 
     sCorrFinish.whenIsActive {
       switch(postBoot.corrMode) {
         is(U(0, 2 bits)) {
-          when(postBoot.corrAcc > 0) {
-            when(postBoot.hasWinner && (postBoot.winCand.payload112 =/= postBoot.curCand.payload112)) {
-              postBoot.shiftAmbig := True
-            }
-            val better = !postBoot.hasWinner ||
-              (postBoot.curCand.errBits < postBoot.winCand.errBits) ||
-              ((postBoot.curCand.errBits === postBoot.winCand.errBits) && (postBoot.corrAcc > postBoot.winR0))
-            when(better) {
-              postBoot.hasWinner  := True
-              postBoot.winCand    := postBoot.curCand
-              postBoot.winIcaoHit := postBoot.curIcaoHit
-              postBoot.winR0      := postBoot.corrAcc
-            }
-          }
-          goto(sNextCand)
+          // Separate pure 28b corrAcc > winR0 compare from errBits combine (cuts 8.10 ns corrBetterR!)
+          postBoot.corrPosR     := (postBoot.corrAcc > 0)
+          postBoot.corrGtWinR   := (postBoot.corrAcc > postBoot.winR0)
+          postBoot.corrErrLtR   := (postBoot.curCand.errBits < postBoot.winCand.errBits)
+          postBoot.corrErrEqR   := (postBoot.curCand.errBits === postBoot.winCand.errBits)
+          postBoot.corrDiffPayR := postBoot.hasWinner && (postBoot.winCand.payload112 =/= postBoot.curCand.payload112)
+          goto(sCorrCommit)
         }
         is(U(1, 2 bits)) {
-          postBoot.winRm       := postBoot.corrAcc
-          postBoot.corrMode    := U(2, 2 bits)
-          postBoot.corrBaseTau := (postBoot.winCand.tau + U(1, 9 bits))
-          postBoot.corrBitIdx  := 0
-          postBoot.corrAcc     := 0
-          goto(sCorrRun)
+          postBoot.winRm    := postBoot.corrAcc
+          postBoot.corrMode := U(2, 2 bits)
+          goto(sCorrStart)
         }
         default {
           postBoot.winRp := postBoot.corrAcc
-          goto(sToaSetup)
+          goto(sToaSetup1a)
         }
       }
     }
 
-    // Parabolic subsample TOA: delta_toa = (rM - rP) / (2*(rM - 2*r0 + rP)), clamped [-0.5, +0.5]
-    sToaSetup.whenIsActive {
-      val numS   = postBoot.winRm.resize(31 bits) - postBoot.winRp.resize(31 bits)
-      val denRaw = postBoot.winRm.resize(31 bits) - (postBoot.winR0.resize(31 bits) |<< 1) + postBoot.winRp.resize(31 bits)
-      val denS   = (denRaw |<< 1)
-      val toaI   = stBoot.jobDisp.startSampleCnt + postBoot.winCand.tau.resize(48 bits)
-      postBoot.toaInt := toaI
+    sCorrCommit.whenIsActive {
+      val better = !postBoot.hasWinner || postBoot.corrErrLtR || (postBoot.corrErrEqR && postBoot.corrGtWinR)
+      when(postBoot.corrPosR) {
+        when(postBoot.corrDiffPayR) {
+          postBoot.shiftAmbig := True
+        }
+        when(better) {
+          postBoot.hasWinner  := True
+          postBoot.winCand    := postBoot.curCand
+          postBoot.winIcaoHit := postBoot.curIcaoHit
+          postBoot.winR0      := postBoot.corrAcc
+        }
+      }
+      goto(sNextCand)
+    }
 
-      when(denS >= 0) {
-        postBoot.outCand.toaUq48_16 := (toaI.resize(64 bits) |<< 16)
-        goto(sDupCheck)
+    // Parabolic subsample TOA: 1 carry per cycle (cuts 9.36 ns 3-serial-carry sToaSetup1!)
+    sToaSetup1a.whenIsActive {
+      postBoot.toaNumS  := postBoot.winRm.resize(31 bits) - postBoot.winRp.resize(31 bits)
+      postBoot.toaSumMp := postBoot.winRm.resize(31 bits) + postBoot.winRp.resize(31 bits)
+      postBoot.toaInt   := stBoot.jobDisp.startSampleCnt + postBoot.winCand.tau.resize(48 bits)
+      goto(sToaSetup1b)
+    }
+
+    sToaSetup1b.whenIsActive {
+      val denRaw = postBoot.toaSumMp - (postBoot.winR0.resize(31 bits) |<< 1)
+      postBoot.toaDenS    := (denRaw |<< 1)
+      postBoot.toaNeg     := (postBoot.toaNumS >= 0) // denS < 0 => delta > 0 iff numS < 0
+      postBoot.toaNumAbs  := postBoot.toaNumS.abs.resize(31 bits)
+      postBoot.toaIntZero := (postBoot.toaInt === 0)
+      goto(sToaSetup1c)
+    }
+
+    sToaSetup1c.whenIsActive {
+      postBoot.toaDenNonNeg := (postBoot.toaDenS >= 0)
+      postBoot.toaDenAbs    := (-postBoot.toaDenS).asUInt.resize(31 bits)
+      goto(sToaSetup2)
+    }
+
+    sToaSetup2.whenIsActive {
+      // Unconditional subtract eliminates 48-bit toaIntM1.LSR (sToaFinish gates on toaIntZero!)
+      postBoot.toaIntM1 := (postBoot.toaInt - U(1, 48 bits))
+      when(postBoot.toaDenNonNeg) {
+        postBoot.outCand.toaUq48_16 := (postBoot.toaInt.resize(64 bits) |<< 16)
+        goto(sDupInit)
       } otherwise {
-        postBoot.toaNeg := (numS >= 0) // denS < 0 => delta > 0 iff numS < 0
         toaDiv.io.start := True
-        toaDiv.io.num   := numS.abs.resize(31 bits)
-        toaDiv.io.den   := (-denS).asUInt.resize(31 bits)
+        toaDiv.io.num   := postBoot.toaNumAbs
+        toaDiv.io.den   := postBoot.toaDenAbs
         goto(sToaWait)
       }
     }
 
     sToaWait.whenIsActive {
       when(toaDiv.io.done) {
-        val rawQ16 = Mux(toaDiv.io.quot > U(32768, 16 bits), U(32768, 16 bits), toaDiv.io.quot)
-        val base64 = (postBoot.toaInt.resize(64 bits) |<< 16)
-        val delta64 = rawQ16.resize(64 bits)
-        val toaFinal = Mux(
-          postBoot.toaNeg,
-          Mux(base64 > delta64, base64 - delta64, U(0, 64 bits)),
-          base64 + delta64,
-        )
-        postBoot.outCand.toaUq48_16 := toaFinal
-        goto(sDupCheck)
+        postBoot.toaRawQ16 := Mux(toaDiv.io.quot > U(32768, 16 bits), U(32768, 16 bits), toaDiv.io.quot)
+        goto(sToaFinish)
       }
     }
 
-    // Duplicate suppression + C/N0 + frequency restoration
-    sDupCheck.whenIsActive {
-      val toaCur48 = postBoot.toaInt
-      val payCur   = postBoot.winCand.payload112
-      val winLen   = io.csr.dupSuppressSamples.resize(48 bits)
-      val dupHits  = Vec(Bool(), 8)
-      for (i <- 0 until 8) {
-        val dt = Mux(toaCur48 >= dupBoot.toa(i), toaCur48 - dupBoot.toa(i), dupBoot.toa(i) - toaCur48)
-        dupHits(i) := dupValid(i) && (dt <= winLen) && ((dupBoot.pay(i) === payCur) || (dt <= U(128, 48 bits)))
-      }
+    sToaFinish.whenIsActive {
+      val rawQ16  = postBoot.toaRawQ16
+      val negFrac = (U(0, 16 bits) - rawQ16) // 65536 - rawQ16 mod 2^16
+      val toaPos  = (postBoot.toaInt.asBits ## rawQ16.asBits).asUInt
+      val toaNegV = Mux(
+        rawQ16 === 0,
+        (postBoot.toaInt.asBits ## B(0, 16 bits)).asUInt,
+        Mux(postBoot.toaIntZero, U(0, 64 bits), (postBoot.toaIntM1.asBits ## negFrac.asBits).asUInt),
+      )
+      postBoot.outCand.toaUq48_16 := Mux(postBoot.toaNeg, toaNegV, toaPos)
+      goto(sDupInit)
+    }
 
-      when(dupHits.asBits.orR) {
+    // Sequential 8-entry duplicate suppression (pipelined read -> diff -> pack -> test cuts 11.35 ns!)
+    sDupInit.whenIsActive {
+      postBoot.dupScanIdx := 0
+      goto(sDupRead)
+    }
+
+    sDupRead.whenIsActive {
+      val idx      = postBoot.dupScanIdx
+      val dupEntry = dupMem.readAsync(idx)
+      postBoot.dupEntryVal := dupValid(idx)
+      postBoot.dupEntryToa := dupEntry(159 downto 112).asUInt
+      postBoot.dupEntryPay := dupEntry(111 downto 0)
+      goto(sDupDiff)
+    }
+
+    sDupDiff.whenIsActive {
+      val diffSigned = postBoot.toaInt.intoSInt - postBoot.dupEntryToa.intoSInt // 49b signed
+      postBoot.dupGe    := !diffSigned.msb
+      postBoot.dupDiffA := diffSigned(47 downto 0).asUInt
+      postBoot.dupDiffB := (postBoot.dupEntryToa - postBoot.toaInt)
+      postBoot.dupPayEq := (postBoot.dupEntryPay === postBoot.winCand.payload112)
+      goto(sDupPack)
+    }
+
+    sDupPack.whenIsActive {
+      val dt48 = Mux(postBoot.dupGe, postBoot.dupDiffA, postBoot.dupDiffB)
+      postBoot.dupEntryHiZ  := !dt48(47 downto 16).orR
+      postBoot.dupEntryDtLo := dt48(15 downto 0)
+      postBoot.dupWithin128 := (dt48(15 downto 0) <= U(128, 16 bits))
+      goto(sDupTest)
+    }
+
+    sDupTest.whenIsActive {
+      val within = postBoot.dupEntryHiZ && (postBoot.dupEntryDtLo <= io.csr.dupSuppressSamples)
+      postBoot.dupHitR := postBoot.dupEntryVal && within && (postBoot.dupPayEq || postBoot.dupWithin128)
+      goto(sDupStep)
+    }
+
+    sDupStep.whenIsActive {
+      when(postBoot.dupHitR) {
         goto(sIdle) // Suppress shift/multi-trigger duplicate!
+      } elsewhen (postBoot.dupScanIdx === U(7, 3 bits)) {
+        goto(sDupRecord)
       } otherwise {
-        // Record emission in circular duplicate table
-        dupValid(dupWrPtr)    := True
-        dupBoot.toa(dupWrPtr) := toaCur48
-        dupBoot.pay(dupWrPtr) := payCur
-        dupWrPtr              := dupWrPtr + 1
+        postBoot.dupScanIdx := postBoot.dupScanIdx + 1
+        goto(sDupRead)
+      }
+    }
 
-        // Compute C_avg/N0 in signed Q8.8 (0 DSPs: 2 * pwl_log2(|S_dc|) - log2_nf)
-        val sAbs      = Mux(postBoot.winCand.sdc === 0, U(1, 28 bits), postBoot.winCand.sdc.abs)
-        val log2S     = FixedPointOps.pwlLog2Q8_8(sAbs)
-        val log2Diff  = FixedPointOps.satSigned((log2S.resize(17 bits) |<< 1) - stBoot.jobDisp.log2NfQ8_8.resize(17 bits), 16)
-        val snrDb     = FixedPointOps.log2ToDbQ8_8(log2Diff)
-        val cn0Q8_8   = FixedPointOps.satSigned(snrDb.resize(17 bits) + S(cfg.cn0CalQ8_8, 17 bits), 16)
-        val freqOut   = FixedPointOps.satSigned(stBoot.jobDisp.freqNormQ1_31.resize(33 bits) + io.csr.loOffsetQ1_31.resize(33 bits), 32)
+    sDupRecord.whenIsActive {
+      // Record emission in circular duplicate table & start pipelined C/N0 (split freq add -> sat!)
+      dupValid(dupWrPtr) := True
+      dupWrEn            := True
+      dupWrPtr           := dupWrPtr + 1
 
-        postBoot.outCand.payload112    := payCur
-        postBoot.outCand.df            := postBoot.winCand.df
-        postBoot.outCand.errBits       := postBoot.winCand.errBits
-        postBoot.outCand.icaoHit       := postBoot.winIcaoHit
-        postBoot.outCand.shiftAmbig    := postBoot.shiftAmbig
-        postBoot.outCand.freqNormQ1_31 := freqOut
-        postBoot.outCand.cn0DbHzQ8_8   := cn0Q8_8
+      val sAbs = Mux(postBoot.winCand.sdc === 0, U(1, 28 bits), postBoot.winCand.sdc.abs)
 
-        when(io.csr.enableIcaoCache && icaoInitDone && (postBoot.winCand.errBits <= U(1, 2 bits))) {
-          goto(sIcaoUpdRead)
-        } otherwise {
-          goto(sEmit)
-        }
+      postBoot.outCand.payload112 := postBoot.winCand.payload112
+      postBoot.outCand.df         := postBoot.winCand.df
+      postBoot.outCand.errBits    := postBoot.winCand.errBits
+      postBoot.outCand.icaoHit    := postBoot.winIcaoHit
+      postBoot.outCand.shiftAmbig := postBoot.shiftAmbig
+      postBoot.freqSum33          := stBoot.jobDisp.freqNormQ1_31.resize(33 bits) + io.csr.loOffsetQ1_31.resize(33 bits)
+      postBoot.cn0SAbs            := sAbs
+      goto(sCn0Step0)
+    }
+
+    // C/N0 Step 0: Tree-CLZ on registered |S_dc| + saturate freqNormQ1_31
+    sCn0Step0.whenIsActive {
+      postBoot.outCand.freqNormQ1_31 := FixedPointOps.satSigned(postBoot.freqSum33, 32)
+      postBoot.cn0SLz                := FixedPointOps.clzUInt(postBoot.cn0SAbs)
+      goto(sCn0Step1a)
+    }
+
+    // C/N0 Step 1a..1b: Split 28b barrel shift from 16-entry LUT lookup (cuts 8.24 ns cn0Diff/cn0Y0!)
+    sCn0Step1a.whenIsActive {
+      postBoot.cn0K       := (U(27, 5 bits) - postBoot.cn0SLz).resize(8 bits)
+      postBoot.cn0NormReg := (postBoot.cn0SAbs |<< postBoot.cn0SLz).resize(28 bits)
+      goto(sCn0Step1b)
+    }
+
+    sCn0Step1b.whenIsActive {
+      val frac12 = postBoot.cn0NormReg(26 downto 15)
+      val seg    = frac12(11 downto 8)
+      postBoot.cn0Y0   := cn0LutY0Vec(seg)
+      postBoot.cn0Diff := cn0LutDiffVec(seg)
+      postBoot.cn0Sub  := frac12(7 downto 0)
+      goto(sCn0Step2a)
+    }
+
+    // C/N0 Step 2a..2d: Pipelined 0-DSP PWL log2(|S_dc|) & 2*log2(|S_dc|) - log2_nf (cuts 19.7 ns path!)
+    sCn0Step2a.whenIsActive {
+      val a9    = postBoot.cn0Diff
+      val b8    = postBoot.cn0Sub
+      val terms = (0 until 8).map(bit => Mux(b8(bit), a9.resize(17 bits) |<< bit, U(0, 17 bits)))
+      postBoot.cn0MulLo := (terms(0) + terms(1)) + (terms(2) + terms(3))
+      postBoot.cn0MulHi := (terms(4) + terms(5)) + (terms(6) + terms(7))
+      goto(sCn0Step2b)
+    }
+
+    sCn0Step2b.whenIsActive {
+      val interpSum = postBoot.cn0MulLo + postBoot.cn0MulHi + U(128, 17 bits)
+      val interp    = interpSum(16 downto 8)
+      postBoot.cn0Frac12 := (postBoot.cn0Y0 + interp.resize(13 bits)).resize(14 bits)
+      goto(sCn0Step2c)
+    }
+
+    sCn0Step2c.whenIsActive {
+      val fracQ08 = FixedPointOps.roundConvergentShift(postBoot.cn0Frac12.intoSInt, 4)
+      postBoot.cn0Log2S := ((postBoot.cn0K.intoSInt.resize(16 bits) |<< 8) + fracQ08.resize(16 bits)).resize(16 bits)
+      goto(sCn0Step2d)
+    }
+
+    sCn0Step2d.whenIsActive {
+      postBoot.cn0Log2Diff := FixedPointOps.satSigned((postBoot.cn0Log2S.resize(17 bits) |<< 1) - stBoot.jobDisp.log2NfQ8_8.resize(17 bits), 16)
+      goto(sCn0Step3a)
+    }
+
+    // C/N0 Step 3a..3b: Pipelined 0-DSP binary-decomposition shift-add multiply by 49321 (cuts 18.75 ns path)
+    sCn0Step3a.whenIsActive {
+      val x = postBoot.cn0Log2Diff.resize(33 bits)
+      postBoot.cn0DbProdA := (x |<< 15) + (x |<< 14) + (x |<< 7)
+      postBoot.cn0DbProdB := (x |<< 5) + (x |<< 3) + x
+      goto(sCn0Step3b)
+    }
+
+    sCn0Step3b.whenIsActive {
+      postBoot.cn0DbProd := postBoot.cn0DbProdA + postBoot.cn0DbProdB
+      goto(sCn0Step4a1)
+    }
+
+    // C/N0 Step 4a1..4a2..4b: Split convergent round -> sat -> K_cal (cuts 7.94 ns cn0SnrDb!)
+    sCn0Step4a1.whenIsActive {
+      postBoot.cn0SnrRnd := FixedPointOps.roundConvergentShift(postBoot.cn0DbProd, 14)
+      goto(sCn0Step4a2)
+    }
+
+    sCn0Step4a2.whenIsActive {
+      postBoot.cn0SnrDb := FixedPointOps.satSigned(postBoot.cn0SnrRnd, 16)
+      goto(sCn0Step4b)
+    }
+
+    sCn0Step4b.whenIsActive {
+      val cn0Q8_8 = FixedPointOps.satSigned(postBoot.cn0SnrDb.resize(17 bits) + S(cfg.cn0CalQ8_8, 17 bits), 16)
+      postBoot.outCand.cn0DbHzQ8_8 := cn0Q8_8
+
+      when(csrEnableIcaoR && icaoInitDone && (postBoot.winCand.errBits <= U(1, 2 bits))) {
+        goto(sIcaoUpdRead)
+      } otherwise {
+        goto(sEmit)
       }
     }
 
@@ -655,25 +1078,37 @@ class Stage5Decoder(
     }
 
     sIcaoUpdWait1.whenIsActive {
-      goto(sIcaoUpdWrite)
+      goto(sIcaoUpdWait2)
     }
 
-    sIcaoUpdWrite.whenIsActive {
-      val raw   = icaoCacheMem.io.rdData
-      val tag   = postBoot.winCand.icao(23 downto icaoSetW)
-      val w0    = raw(15 downto 0)
-      val w1    = raw(31 downto 16)
-      val plru  = raw(32)
-      val hit0  = raw(15) && (raw(14 downto 0) === tag)
-      val hit1  = raw(31) && (raw(30 downto 16) === tag)
-      val newE  = True ## tag
+    sIcaoUpdWait2.whenIsActive {
+      goto(sIcaoUpdCalc1)
+    }
+
+    // Split tag compare from 36-bit cache line pack (cuts 8.01 ns icaoWrDataR!)
+    sIcaoUpdCalc1.whenIsActive {
+      val raw = icaoCacheMem.io.rdData
+      val tag = postBoot.winCand.icao(23 downto icaoSetW)
+      postBoot.icaoUpdRaw  := raw
+      postBoot.icaoUpdHit0 := raw(15) && (raw(14 downto 0) === tag)
+      postBoot.icaoUpdHit1 := raw(31) && (raw(30 downto 16) === tag)
+      goto(sIcaoUpdCalc2)
+    }
+
+    sIcaoUpdCalc2.whenIsActive {
+      val raw  = postBoot.icaoUpdRaw
+      val tag  = postBoot.winCand.icao(23 downto icaoSetW)
+      val w0   = raw(15 downto 0)
+      val w1   = raw(31 downto 16)
+      val plru = raw(32)
+      val newE = True ## tag
 
       val nextW0   = Bits(16 bits)
       val nextW1   = Bits(16 bits)
       val nextPlru = Bool()
-      when(hit0) {
+      when(postBoot.icaoUpdHit0) {
         nextW0 := w0; nextW1 := w1; nextPlru := True
-      } elsewhen (hit1) {
+      } elsewhen (postBoot.icaoUpdHit1) {
         nextW0 := w0; nextW1 := w1; nextPlru := False
       } elsewhen (!plru) {
         nextW0 := newE; nextW1 := w1; nextPlru := True
@@ -681,9 +1116,15 @@ class Stage5Decoder(
         nextW0 := w0; nextW1 := newE; nextPlru := False
       }
 
+      postBoot.icaoWrAddrR := postBoot.winCand.icao(icaoSetW - 1 downto 0).asUInt
+      postBoot.icaoWrDataR := B(0, 3 bits) ## nextPlru ## nextW1 ## nextW0
+      goto(sIcaoUpdWrite)
+    }
+
+    sIcaoUpdWrite.whenIsActive {
       icaoWrEn   := True
-      icaoWrAddr := postBoot.winCand.icao(icaoSetW - 1 downto 0).asUInt
-      icaoWrData := B(0, 3 bits) ## nextPlru ## nextW1 ## nextW0
+      icaoWrAddr := postBoot.icaoWrAddrR
+      icaoWrData := postBoot.icaoWrDataR
       goto(sEmit)
     }
 
@@ -699,5 +1140,5 @@ class Stage5Decoder(
     }
   }
 
-  io.busy := !postFsm.isActive(postFsm.sIdle) || p2DonePipe.orR || sValD1 || sValD2 || corrValD1 || corrValD2
+  io.busy := !postFsm.isActive(postFsm.sIdle) || p2DonePipe.orR || sValD1 || sValD2 || sValD3 || sValD4 || corrValPipe.orR || candWrEnD6
 }

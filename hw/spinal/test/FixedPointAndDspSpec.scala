@@ -54,6 +54,7 @@ class FixedPointAndDspSpec extends AnyFunSuite {
   }
 
   private val simCfg = SimConfig
+    .addSimulatorFlag("-Wno-fatal")
     .withConfig(
       SpinalConfig(
         defaultClockDomainFrequency = FixedFrequency(128 MHz),
@@ -94,7 +95,7 @@ class FixedPointAndDspSpec extends AnyFunSuite {
         (refSatSigned(refRoundConv(reFull, 16), 18), refSatSigned(refRoundConv(imFull, 16), 18))
       }
 
-      val latency = 4
+      val latency = 5
       for (i <- 0 until (vectors.size + latency)) {
         if (i < vectors.size) {
           val (ar, ai, br, bi) = vectors(i)
@@ -120,7 +121,7 @@ class FixedPointAndDspSpec extends AnyFunSuite {
       val max18   = (1 << 17) - 1
       val vectors = Seq(0, 1, -1, 2, -2, 3, -3, max18, -max18) ++
         Seq.fill(500)(rng.nextInt(2 * max18 + 1) - max18)
-      val latency = 2
+      val latency = 4
       for (i <- 0 until (vectors.size + latency)) {
         if (i < vectors.size) dut.io.x #= vectors(i)
         dut.clockDomain.waitSampling()

@@ -1,0 +1,12 @@
+`verilator_config
+// Strict Verilator lint waivers:
+// - ZERO waivers on hand-written Verilog (rom_sdp_hex.v, rom_tdp_hex.v, cuckoo_rom_bank.v, board shells).
+// - ZERO WIDTH / WIDTHTRUNC waivers anywhere.
+// - Scoped strictly to SpinalHDL single-file emitted AdsbRxCore.v boilerplate:
+//   * DECLFILENAME: SpinalHDL emits all modules into one AdsbRxCore.v file (oneFilePerComponent = false).
+//   * UNUSEDSIGNAL: SpinalHDL emits unused CSR bundle subfields, FSM *_string debug regs,
+//     unused aresetn in reset-free submodules, and internal tmp_* intermediate wires.
+//   * UNUSEDPARAM (*_BOOT_OH_ID): SpinalHDL binaryOneHot StateMachine emits an unused *_BOOT_OH_ID = 0 localparam.
+lint_off -rule DECLFILENAME -file "*AdsbRxCore.v"
+lint_off -rule UNUSEDSIGNAL -file "*AdsbRxCore.v"
+lint_off -rule UNUSEDPARAM -file "*AdsbRxCore.v" -match "*_BOOT_OH_ID*"

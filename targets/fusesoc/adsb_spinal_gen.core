@@ -1,0 +1,18 @@
+CAPI=2:
+name: adsb:generators:spinal_gen:0.1.0
+description: FuseSoC CAPI2 generator that invokes ./millw AdsbRxCoreGen to elaborate AdsbRxCore RTL and .hex ROMs
+
+generators:
+  adsb_spinal_gen:
+    interpreter: python3
+    command: generators/spinal_gen.py
+    description: Elaborate AdsbRxCore.v, leaf ROM blackboxes, deterministic .hex ROM tables, and manifest.json
+    usage: |
+      Parameters (all optional):
+        ring_depth       : Power-of-2 IQ ring buffer depth (default: 16384; use 8192 for BRAM-Opt A)
+        with_csr         : Enable 32-bit AXI4-Lite CSR slave (default: true)
+        build_id         : 32-bit hex BUILD_ID or "git" for HEAD short SHA (default: "41445342")
+        trig_fifo_depth  : Power-of-2 trigger FIFO depth (default: 64)
+        icao_cache_sets  : Power-of-2 ICAO cache set count (default: 512)
+        frame_fifo_depth : Power-of-2 output frame FIFO depth (default: 32)
+        rom_dir          : Relative directory embedded in $readmemh INIT_FILE (default: ".")

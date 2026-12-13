@@ -46,6 +46,25 @@ make -C sim/verilator_harness release
 uv run pytest -v -s -m rtl_montecarlo sim/tests/rtl/test_rtl_montecarlo_and_sigmf.py
 ```
 
+## Quick Start (Step 3: Dockerized FuseSoC & Lattice ECP5 128 MHz Portability Canary)
+
+Build the pinned toolchain container (OSS CAD Suite `2026-12-12`, JDK 21 + pre-warmed `./millw`, Python/`uv` with FuseSoC/Edalize/cocotb/pytest; auto-detects `docker` or `podman`):
+
+```bash
+# Build the local pinned FPGA toolchain image
+./docker/run.sh --build
+
+# Strict Verilator lint on core and ULX3S-85F shell via FuseSoC
+./docker/run.sh fusesoc --config fusesoc.conf run --target=lint adsb:core:adsb_rx_core:0.1.0
+./docker/run.sh fusesoc --config fusesoc.conf run --target=lint adsb:boards:ulx3s_85f:0.1.0
+
+# End-to-end Lattice ECP5 (LFE5U-85F-6BG381C, 128 MHz) canary + resource/timing gate + RTL tarball
+./docker/run.sh python targets/fusesoc/run_ecp5_canary.py --package-rtl build/adsb_core_rtl.tar.gz
+
+# Step 3 FuseSoC generator and canary checker unit tests
+./docker/run.sh pytest -v sim/tests/unit/test_fusesoc_and_canary.py
+```
+
 ## Repository Structure
 
 ```text

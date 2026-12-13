@@ -1,0 +1,83 @@
+CAPI=2:
+name: adsb:boards:ulx3s_85f:0.1.0
+description: Lattice ECP5 ULX3S-85F (LFE5U-85F-6BG381C) 128 MHz portability canary target
+
+filesets:
+  rtl:
+    files:
+      - adsb_ulx3s_85f_top.v
+    file_type: verilogSource
+    depend:
+      - adsb:core:adsb_rx_core:0.1.0
+
+  constraints:
+    files:
+      - ulx3s_85f.lpf
+    file_type: LPF
+
+  trellis_scripts:
+    files:
+      - ecp5_pack_regs.py: {file_type: user}
+
+  lint_support:
+    files:
+      - ehxplll_lint_stub.v: {file_type: verilogSource}
+
+targets:
+  default: &synth
+    description: Lattice ECP5 LFE5U-85F-6BG381C 128 MHz Yosys + nextpnr-ecp5 + ecppack synthesis
+    filesets:
+      - rtl
+      - constraints
+      - trellis_scripts
+    toplevel: adsb_ulx3s_85f_top
+    default_tool: trellis
+    tools:
+      trellis:
+        yosys_synth_options:
+          - -abc9
+        nextpnr_options:
+          - --85k
+          - --package
+          - CABGA381
+          - --speed
+          - "6"
+          - --freq
+          - "128"
+          - --router
+          - router2
+          - --tmg-ripup
+          - --router2-alt-weights
+          - --placer-heap-timingweight
+          - "60"
+          - --placer-heap-critexp
+          - "3"
+          - --seed
+          - "13"
+          - --pre-pack
+          - src/adsb_boards_ulx3s_85f_0.1.0/ecp5_pack_regs.py
+          - --report
+          - nextpnr_report.json
+
+  synth:
+    <<: *synth
+
+  lint:
+    description: Strict Verilator lint-only verification on ULX3S-85F shell and AdsbRxCore
+    filesets:
+      - rtl
+      - lint_support
+    toplevel: adsb_ulx3s_85f_top
+    default_tool: verilator
+    tools:
+      verilator:
+        mode: lint-only
+        verilator_options:
+          - -Wall
+          - --Werror-WIDTH
+          - --Werror-LATCH
+          - --Werror-UNDRIVEN
+          - --Werror-UNUSEDSIGNAL
+          - --Werror-IMPLICIT
+          - --Werror-PINMISSING
+          - --Werror-MULTIDRIVEN
