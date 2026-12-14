@@ -396,6 +396,10 @@ def make_plot(
     ax3 = fig.add_subplot(gs[1, 0], projection="polar")
     ax3.set_theta_zero_location("N")
     ax3.set_theta_direction(-1)
+    ax3.set_thetagrids(
+        [0, 45, 90, 135, 180, 225, 270, 315],
+        labels=["N", "NE", "E", "SE", "S", "SW", "W", "NW"],
+    )
     theta_rad = np.radians(brgs)
     alt_vmin, alt_vmax = 0.0, max(42.0, float(np.percentile(alts_kft, 99.9)))
     ax3.scatter(
