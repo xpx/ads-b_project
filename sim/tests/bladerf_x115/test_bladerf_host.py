@@ -12,7 +12,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from host.bladerf_adsb.cli import FrameSinkMux, PersistentReceiverDaemon, send_control_command
+from host.bladerf_adsb.cli import (
+    FrameSinkMux,
+    PersistentReceiverDaemon,
+    build_parser,
+    run_hardware_selftest,
+    send_control_command,
+)
 from host.bladerf_adsb.device import (
     ADSB_CORE_BUILD_ID,
     BANK_CORE,
@@ -23,7 +29,9 @@ from host.bladerf_adsb.device import (
     CORE_REG_LO_OFFSET_Q1_31,
     MAILBOX_MAGIC_BYTE,
     SHELL_ID_MAGIC,
+    SHELL_REG_CNT_SIGMF_SAMPLES,
     SHELL_REG_CTRL,
+    SHELL_REG_HB_PERIOD,
     SHELL_REG_ID,
     SHELL_REG_SIGMF_PACE,
     SHELL_REG_STATUS,
@@ -46,10 +54,13 @@ from host.bladerf_adsb.protocol import (
     toa_to_mlat_12mhz,
 )
 from host.bladerf_adsb.sigmf_streamer import (
+    DEFAULT_CHUNK_SAMPLES,
     FX3_SS_BLOCK_WORDS,
+    compare_frames_against_jsonl,
     iter_sigmf_ci16_chunks,
     load_sigmf_metadata,
     stream_sigmf_file,
+    synthesize_selftest_sigmf,
 )
 from sim.golden_model.stage6a_framing import DecodedFrame
 from targets.bladerf_x115.check_quartus_reports import (
@@ -84,7 +95,9 @@ class MockBladeRfBackend:
             SHELL_REG_ID: SHELL_ID_MAGIC,
             SHELL_REG_CTRL: (4 << 8) | (1 << 3) | (1 << 2) | 1,
             SHELL_REG_SIGMF_PACE: 16,
+            SHELL_REG_HB_PERIOD: 32_000_000,
             SHELL_REG_STATUS: (1 << 2) | 1,  # active_mode=1, pll_locked=1
+            SHELL_REG_CNT_SIGMF_SAMPLES: 0,
         }
 
     def open(self, device_spec: str | None = None) -> None:
@@ -160,6 +173,18 @@ class MockBladeRfBackend:
 
     def sync_tx(self, samples_bytes: bytes, timeout_ms: int = 5000) -> None:
         self.tx_chunks.append(samples_bytes)
+        self.shell_regs[SHELL_REG_CNT_SIGMF_SAMPLES] = (
+            self.shell_regs.get(SHELL_REG_CNT_SIGMF_SAMPLES, 0) + (len(samples_bytes) // 4)
+        ) & 0xFFFFFFFF
+
+    def device_info(self) -> dict[str, object]:
+        return {
+            "backend": "mock",
+            "board_name": "mock-bladerf1",
+            "serial": "00000000000000000000000000000000",
+            "fpga_size_kle": 115,
+            "usb_speed": "SUPER_SPEED",
+        }
 
 
 def _sample_frame(payload_hex: str = "8d1a1a2299441a00112233445566") -> DecodedFrame:
@@ -352,7 +377,8 @@ def test_sigmf_streamer_ci16_and_cf32_and_daemon_ctl(tmp_path: Path) -> None:
     ctrl = AdsbBladeRfController(backend)
 
     res = stream_sigmf_file(ctrl, meta, flush_trailer_samples=2000)
-    assert res.samples_sent == total_samples
+    assert res.samples_sent >= total_samples
+    assert res.samples_sent % DEFAULT_CHUNK_SAMPLES == 0
     assert res.crc_errors == 0
     assert len(res.frames) == 1 and res.frames[0] == fr
 
@@ -448,3 +474,167 @@ Total PLLs : 3 / 4 ( 75 % )
     # Verify timing gate catches sub-128 MHz regression
     fails = evaluate_gates(metrics, QuartusGateThresholds(min_adsb_fmax_mhz=140.0))
     assert any("Fmax" in f for f in fails)
+
+
+def test_compare_frames_against_jsonl_and_disable_dc_notch(tmp_path: Path) -> None:
+    fr0 = _sample_frame("8d1a1a2299441a00112233445566")
+    fr1 = DecodedFrame(
+        payload_112=0x8D400AFE990C2FABF0043617AA40,
+        err_bits=0,
+        df=17,
+        icao_hit=True,
+        shift_ambig=False,
+        iq_ovf=False,
+        trig_ovf=False,
+        toa_samples_uq48_16=(10_000_000 << 16),  # 1.25 s @ 8 Msps
+        freq_norm_q1_31=int(round((-50_000.0 / 8_000_000.0) * (1 << 31))),
+        cn0_dbhz_q8_8=int(round(80.0 * 256.0)),
+        seq_num=43,
+    )
+    jsonl_path = tmp_path / "golden.jsonl"
+    jsonl_path.write_text(
+        "\n".join(json.dumps(f.to_json_dict()) for f in (fr0, fr1)) + "\n",
+        encoding="utf-8",
+    )
+
+    # Full match (with slight 1/16-sample TOA delta on fr0)
+    fr0_hw = DecodedFrame(
+        payload_112=fr0.payload_112,
+        err_bits=fr0.err_bits,
+        df=fr0.df,
+        icao_hit=fr0.icao_hit,
+        shift_ambig=fr0.shift_ambig,
+        iq_ovf=False,
+        trig_ovf=False,
+        toa_samples_uq48_16=fr0.toa_samples_uq48_16 + 0x1000,  # +1/16 sample = 7.8125 ns
+        freq_norm_q1_31=fr0.freq_norm_q1_31,
+        cn0_dbhz_q8_8=fr0.cn0_dbhz_q8_8,
+        seq_num=0,
+    )
+    cmp_full = compare_frames_against_jsonl([fr0_hw, fr1], jsonl_path)
+    assert cmp_full["matched"] == 2
+    assert cmp_full["fpga_only"] == 0
+    assert cmp_full["ref_only"] == 0
+    assert cmp_full["recall"] == pytest.approx(1.0)
+    assert cmp_full["precision"] == pytest.approx(1.0)
+    assert cmp_full["pass_99_8pct"] is True
+    assert cmp_full["toa_diff_p99_ns"] == pytest.approx(7.734, abs=0.05)
+    assert cmp_full["toa_rms_ns"] == pytest.approx(5.524, abs=0.05)
+
+    # max_seconds=1.0 should filter out fr1 (at 1.25 s) from reference
+    cmp_1s = compare_frames_against_jsonl([fr0_hw], jsonl_path, max_seconds=1.0)
+    assert cmp_1s["ref_frame_count"] == 1
+    assert cmp_1s["matched"] == 1
+    assert cmp_1s["ref_only"] == 0
+
+    # Verify CLI parser exposes --disable-dc-notch, --compare-jsonl, and selftest
+    parser = build_parser()
+    ns_sig = parser.parse_args(
+        [
+            "sigmf",
+            "rec.sigmf-meta",
+            "--disable-dc-notch",
+            "--compare-jsonl",
+            str(jsonl_path),
+            "--loop",
+            "--wait-beast",
+        ]
+    )
+    assert ns_sig.disable_dc_notch is True
+    assert ns_sig.compare_jsonl == jsonl_path
+    assert ns_sig.loop is True
+    assert ns_sig.wait_beast is True
+    ns_st = parser.parse_args(["selftest", "--bitstream", "foo.rbf", "--skip-rf"])
+    assert ns_st.bitstream == Path("foo.rbf")
+    assert ns_st.skip_rf is True
+
+    # Verify stream_sigmf_file passes enable_dc_notch=False into CORE_REG_CTRL bit 1
+    meta = tmp_path / "tiny.sigmf-meta"
+    data = tmp_path / "tiny.sigmf-data"
+    meta.write_text(
+        json.dumps(
+            {
+                "global": {"core:datatype": "ci16_le", "core:sample_rate": 8_000_000},
+                "captures": [{"core:sample_start": 0, "core:frequency": 1_090_000_000}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    data.write_bytes(bytes(1024 * 4))
+
+    backend = MockBladeRfBackend()
+    backend.rx_queue.append(pack_fpga_record(RECORD_TYPE_DATA, rec_seq=1, active_mode=2, frame=fr0))
+    ctrl = AdsbBladeRfController(backend)
+    res = stream_sigmf_file(
+        ctrl,
+        meta,
+        enable_dc_notch=False,
+        compare_jsonl=jsonl_path,
+        max_seconds=1.0,
+        flush_trailer_samples=2048,
+    )
+    assert (ctrl.csr_read(BANK_CORE, CORE_REG_CTRL) & 0x02) == 0
+    assert res.golden_comparison is not None
+    assert res.golden_comparison["matched"] == 1
+
+
+def test_run_hardware_selftest_pass_skip_rf_and_fail(tmp_path: Path) -> None:
+    # Precompute expected golden frames for the deterministic 3-burst selftest dataset
+    _meta, _specs, golden_frames = synthesize_selftest_sigmf(tmp_path / "synth_check")
+    assert len(golden_frames) == 3
+
+    backend = MockBladeRfBackend()
+    orig_sync_tx = backend.sync_tx
+    sent_once = {"done": False}
+
+    def _mock_fpga_decode_on_tx(samples_bytes: bytes, timeout_ms: int = 5000) -> None:
+        orig_sync_tx(samples_bytes, timeout_ms=timeout_ms)
+        if not sent_once["done"]:
+            sent_once["done"] = True
+            pkt_blob = b"".join(
+                pack_fpga_record(RECORD_TYPE_DATA, rec_seq=i, active_mode=2, frame=gf)
+                for i, gf in enumerate(golden_frames)
+            )
+            backend.rx_queue.append(pkt_blob)
+
+    backend.sync_tx = _mock_fpga_decode_on_tx  # type: ignore[method-assign]
+    ctrl = AdsbBladeRfController(backend)
+
+    # 1. Run with skip_rf=True (Mode 2 HIL focus)
+    rbf = tmp_path / "fake.rbf"
+    rbf.write_bytes(b"\x00" * 64)
+    rep_skip = run_hardware_selftest(ctrl, bitstream=rbf, skip_rf=True)
+    assert rep_skip["passed"] is True
+    assert backend.loaded_rbf == rbf
+    assert rep_skip["stages"]["fpga_ids"]["passed"] is True
+    assert rep_skip["stages"]["csr_loopback"]["passed"] is True
+    assert rep_skip["stages"]["sigmf_hil"]["passed"] is True
+    assert rep_skip["stages"]["sigmf_hil"]["matched_frames"] == 3
+    assert rep_skip["stages"]["raw_iq_passthrough"]["passed"] is True
+    assert rep_skip["stages"]["live_rf_heartbeat"]["skipped"] is True
+    # Confirm CSR loopback restored original HB_PERIOD
+    assert ctrl.csr_read(BANK_SHELL, SHELL_REG_HB_PERIOD) == 32_000_000
+
+    # 2. Run with skip_rf=False and inject a heartbeat record during Stage 5
+    sent_once["done"] = False
+    orig_sync_rx = backend.sync_rx
+
+    def _mock_rx_with_hb(num_samples: int, timeout_ms: int = 1000) -> bytes:
+        if (
+            not backend.rx_queue
+            and ((backend.shell_regs[SHELL_REG_STATUS] >> 2) & 0x3) == int(RxMode.ADSB_RF_LIVE)
+        ):
+            return pack_fpga_record(RECORD_TYPE_HEARTBEAT, rec_seq=99, active_mode=1)
+        return orig_sync_rx(num_samples, timeout_ms=timeout_ms)
+
+    backend.sync_rx = _mock_rx_with_hb  # type: ignore[method-assign]
+    rep_full = run_hardware_selftest(ctrl, skip_rf=False)
+    assert rep_full["passed"] is True
+    assert rep_full["stages"]["live_rf_heartbeat"]["passed"] is True
+    assert rep_full["stages"]["live_rf_heartbeat"]["heartbeats_received"] >= 1
+
+    # 3. Verify failure when FPGA returns 0 decoded frames in Stage 3
+    backend.sync_tx = orig_sync_tx  # type: ignore[method-assign]
+    rep_fail = run_hardware_selftest(ctrl, skip_rf=True)
+    assert rep_fail["passed"] is False
+    assert rep_fail["stages"]["sigmf_hil"]["passed"] is False

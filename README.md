@@ -8,6 +8,8 @@ A vendor-agnostic FPGA implementation and bit-accurate fixed-point reference mod
 - [FPGA Architecture & Sizing Study](doc/fpga_architecture.md)
 - [Multi-Vendor FPGA Tool Flow & Verification Guide](doc/tool_flow.md)
 - [Architecture Review & Design Decision Log](doc/architecture_review.md)
+- [Lattice ECP5 ULX3S-85F Resource & Timing Report](doc/ecp5_ulx3s_85f_resource_report.md)
+- [Nuand bladeRF 1.0 x115 Resource & Timing Report](doc/bladerf_x115_resource_report.md)
 
 ## Quick Start (Step 1: Python Golden Model)
 
@@ -82,12 +84,19 @@ uv run pytest -v sim/tests/bladerf_x115/test_bladerf_host.py
 ./targets/bladerf_x115/build_bladerf_x115.sh --docker
 uv run python targets/bladerf_x115/check_quartus_reports.py build/bladerf_x115/out/
 
-# Host CLI (adsb-bladerf): load bitstream, run live RF or deterministic SigMF replay, and live control
-adsb-bladerf load --rbf build/bladerf_x115/out/adsb_more1090x115.rbf
-adsb-bladerf rf --lo-profile +500k --beast-listen 0.0.0.0:30005 --avr-listen 0.0.0.0:30002 --print-frames
-adsb-bladerf sigmf path/to/capture.sigmf-meta --verify-golden
-adsb-bladerf run --lo-profile +4m --beast-listen 0.0.0.0:30005 --ctl-sock /tmp/adsb_bladerf.sock
-adsb-bladerf ctl --sock /tmp/adsb_bladerf.sock status
+# Host CLI (adsb-bladerf): load bitstream, run automated self-test, live RF, SigMF HIL replay, and live control
+adsb-bladerf load build/bladerf_x115/out/adsb_more1090x115.rbf
+adsb-bladerf selftest --bitstream build/bladerf_x115/out/adsb_more1090x115.rbf --skip-rf
+adsb-bladerf rf --lo-profile +500k --beast-listen 0.0.0.0:30005 --avr-listen 0.0.0.0:30002
+adsb-bladerf sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
+  --disable-dc-notch --compare-jsonl sim/datasets/madrid_1090/madrid_cuckoo_v1.jsonl --quiet
+adsb-bladerf run --lo-profile +4m --beast-listen 0.0.0.0:30005 --ctrl-listen 127.0.0.1:30099
+adsb-bladerf ctl --ctrl-addr 127.0.0.1:30099 status
+
+# Live ADS-B map (Dockerized readsb + tar1090 at http://localhost:8080 fed from bladeRF x115 Beast TCP :30005)
+./docker/run_tar1090.sh start
+adsb-bladerf sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
+  --disable-dc-notch --beast-listen 0.0.0.0:30005 --wait-beast --loop --quiet
 ```
 
 ## Repository Structure

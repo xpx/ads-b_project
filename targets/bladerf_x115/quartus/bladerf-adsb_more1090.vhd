@@ -568,10 +568,12 @@ begin
     i2c_scl_in <= si_scl;
     i2c_sda_in <= si_sda;
 
-    -- LMS6002D control & RF switches (TX RF permanently muted)
+    -- LMS6002D control & RF switches
+    -- Note: lms_tx_enable must follow nios_gpio.o.lms_tx_enable so libbladeRF can lock
+    -- the LMS6002D TX VCO/PLL during bladerf1_initialize(); TX baseband stays zeroed in U_lms6002d.
     lms_reset     <= nios_gpio.o.lms_reset;
     lms_rx_enable <= nios_gpio.o.lms_rx_enable;
-    lms_tx_enable <= '0';
+    lms_tx_enable <= nios_gpio.o.lms_tx_enable;
     lms_rx_v      <= nios_gpio.o.lms_rx_v;
     lms_tx_v      <= nios_gpio.o.lms_tx_v;
 

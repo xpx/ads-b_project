@@ -1,0 +1,28 @@
+services:
+  tar1090:
+    image: ghcr.io/sdr-enthusiasts/docker-tar1090:latest
+    container_name: adsb-tar1090
+    restart: unless-stopped
+    ports:
+      - "${TAR1090_PORT:-8080}:80"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - TZ=UTC
+      - BEASTHOST=host.docker.internal
+      - BEASTPORT=30005
+      # Reference receiver coordinates (default: Adolfo Suarez Madrid-Barajas LEMD for Madrid SigMF)
+      - LAT=${ADSB_LAT:-40.4722}
+      - LONG=${ADSB_LON:--3.5608}
+      - TAR1090_DEFAULTCENTERLAT=${ADSB_LAT:-40.4722}
+      - TAR1090_DEFAULTCENTERLON=${ADSB_LON:--3.5608}
+      - TAR1090_DEFAULTZOOM=${TAR1090_ZOOM:-9}
+      - TAR1090_SITESHOW=true
+      - TAR1090_PAGETITLE=bladeRF x115 FPGA ADS-B Receiver (more1090-class)
+      - TAR1090_ENABLE_AC_DB=true
+      - UPDATE_TAR1090=false
+      # Allow readsb to accept Beast feed cleanly during repeated SigMF HIL replays
+      - READSB_EXTRA_ARGS=--net-beast-reduce-interval=0.25 --max-range=450
+    tmpfs:
+      - /run:exec,size=64M
+      - /var/log

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -182,19 +183,49 @@ class BladeRfBackend(Protocol):
     def enable_module(self, channel: int, enable: bool) -> None: ...
     def sync_rx(self, num_samples: int, timeout_ms: int = 1000) -> bytes: ...
     def sync_tx(self, samples_bytes: bytes, timeout_ms: int = 5000) -> None: ...
+    def device_info(self) -> dict[str, Any]: ...
 
 
 class CtypesBladeRfBackend:
     """Zero-compilation ctypes wrapper over stock system libbladeRF."""
 
     def __init__(self, lib_path: str | None = None) -> None:
-        resolved = lib_path or ctypes.util.find_library("bladeRF") or "libbladeRF.so.2"
-        try:
-            self._lib = ctypes.CDLL(resolved)
-        except OSError as exc:
+        candidates: list[str] = []
+        if lib_path:
+            candidates.append(lib_path)
+        env_lib = os.environ.get("BLADERF_LIB_PATH")
+        if env_lib:
+            candidates.append(env_lib)
+        sys_lib = ctypes.util.find_library("bladeRF")
+        if sys_lib:
+            candidates.append(sys_lib)
+        candidates.append("libbladeRF.so.2")
+        local_built = (
+            Path(__file__).resolve().parents[2]
+            / "build"
+            / "bladerf_x115"
+            / "libbladerf_build"
+            / "output"
+            / "libbladeRF.so.2"
+        )
+        if local_built.is_file():
+            candidates.append(str(local_built))
+
+        last_exc: OSError | None = None
+        self._lib = None
+        self._resolved_lib = candidates[0]
+        for cand in candidates:
+            try:
+                self._lib = ctypes.CDLL(cand)
+                self._resolved_lib = cand
+                break
+            except OSError as exc:
+                last_exc = exc
+        if self._lib is None:
             raise BladeRfError(
-                f"Could not load libbladeRF ({resolved!r}). Install libbladeRF / bladeRF-dev."
-            ) from exc
+                f"Could not load libbladeRF (tried {candidates!r}). "
+                "Install libbladeRF or set BLADERF_LIB_PATH."
+            ) from last_exc
         self._dev = ctypes.c_void_p(0)
         self._bind_prototypes()
 
@@ -286,6 +317,19 @@ class CtypesBladeRfBackend:
             ctypes.c_uint,
         ]
         L.bladerf_sync_tx.restype = ctypes.c_int
+
+        if hasattr(L, "bladerf_get_serial"):
+            L.bladerf_get_serial.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            L.bladerf_get_serial.restype = ctypes.c_int
+        if hasattr(L, "bladerf_get_board_name"):
+            L.bladerf_get_board_name.argtypes = [ctypes.c_void_p]
+            L.bladerf_get_board_name.restype = ctypes.c_char_p
+        if hasattr(L, "bladerf_get_fpga_size"):
+            L.bladerf_get_fpga_size.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            L.bladerf_get_fpga_size.restype = ctypes.c_int
+        if hasattr(L, "bladerf_device_speed"):
+            L.bladerf_device_speed.argtypes = [ctypes.c_void_p]
+            L.bladerf_device_speed.restype = ctypes.c_int
 
     def _check(self, rc: int, fn: str) -> None:
         if rc != 0:
@@ -423,6 +467,32 @@ class CtypesBladeRfBackend:
             ),
             "bladerf_sync_tx",
         )
+
+    def device_info(self) -> dict[str, Any]:
+        """Query physical bladeRF hardware identity directly from libbladeRF."""
+        info: dict[str, Any] = {
+            "backend": "libbladeRF",
+            "library": self._resolved_lib,
+        }
+        if not self._dev.value:
+            return info
+        if hasattr(self._lib, "bladerf_get_board_name"):
+            raw_name = self._lib.bladerf_get_board_name(self._dev)
+            if raw_name:
+                info["board_name"] = raw_name.decode("utf-8", errors="replace")
+        if hasattr(self._lib, "bladerf_get_serial"):
+            serial_buf = ctypes.create_string_buffer(64)
+            if self._lib.bladerf_get_serial(self._dev, serial_buf) == 0:
+                info["serial"] = serial_buf.value.decode("utf-8", errors="replace")
+        if hasattr(self._lib, "bladerf_get_fpga_size"):
+            fpga_size = ctypes.c_int(0)
+            if self._lib.bladerf_get_fpga_size(self._dev, ctypes.byref(fpga_size)) == 0:
+                info["fpga_size_kle"] = int(fpga_size.value)
+        if hasattr(self._lib, "bladerf_device_speed"):
+            spd = int(self._lib.bladerf_device_speed(self._dev))
+            speed_names = {0: "UNKNOWN", 1: "HIGH_SPEED", 2: "SUPER_SPEED"}
+            info["usb_speed"] = speed_names.get(spd, f"CODE_{spd}")
+        return info
 
 
 class AdsbBladeRfController:
