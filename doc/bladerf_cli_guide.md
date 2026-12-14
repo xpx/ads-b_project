@@ -299,6 +299,12 @@ utc_iso,unix_s,seq,df,icao,err_bits,icao_hit,shift_ambig,iq_ovf,trig_ovf,cn0_dbh
 - `freq_hz`: Carrier frequency offset from nominal `1,090.0 MHz` (`Q1.31` cycles/sample × `8 MHz`).
 - `payload`: 28-character lowercase hex 112-bit Extended Squitter payload.
 
+**Coverage Plot from CSV Logs (`host/bladerf_adsb/plot_coverage.py`):**
+```bash
+python -m host.bladerf_adsb.plot_coverage logs/*.csv --out logs/rf_adsb_all_range_alt.png
+# Optional overrides: --rx-lat 57.0086 --rx-lon 9.9350 --sector-deg 1
+```
+
 ### SigMF Recordings (`--record-sigmf <prefix>`)
 - Writes compliant `<prefix>.sigmf-data` (`ci16_le`, `8.000 Msps` post-DDC Q1.15) and `<prefix>.sigmf-meta` including `adsb:first_sample_cnt`, `adsb:lo_profile`, `adsb:gain_db`, `adsb:tap_mode`, `adsb:capped`, and automatic `annotations` if any USB sample gap occurs.
 - Default `--max-sigmf-mb 128` caps recordings at `128 MiB` (`~4.0 s`) to prevent runaway disk usage during long live runs (`--max-sigmf-mb 0` disables the cap).
