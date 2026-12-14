@@ -2,22 +2,23 @@
 # Launch Dockerized readsb + tar1090 live ADS-B map fed by adsb-bladerf Beast TCP (:30005).
 #
 # Usage:
-#   ./docker/run_tar1090.sh start   # Start tar1090 at http://localhost:8080 (default)
+#   ./docker/run_tar1090.sh start   # Start tar1090 at http://0.0.0.0:8080 (default)
 #   ./docker/run_tar1090.sh stop    # Stop and remove container
 #   ./docker/run_tar1090.sh logs    # Tail container logs
 #
 # Environment overrides:
-#   TAR1090_PORT=8080  BEAST_PORT=30005  ADSB_LAT=40.4722  ADSB_LON=-3.5608  TAR1090_ZOOM=9
+#   TAR1090_BIND=0.0.0.0  TAR1090_PORT=8080  BEAST_PORT=30005  ADSB_LAT=57.0086  ADSB_LON=9.9350  TAR1090_ZOOM=8
 set -euo pipefail
 
 CMD="${1:-start}"
 CONTAINER_NAME="${TAR1090_CONTAINER:-adsb-tar1090}"
 IMAGE="${TAR1090_IMAGE:-ghcr.io/sdr-enthusiasts/docker-tar1090:latest}"
+BIND_HOST="${TAR1090_BIND:-0.0.0.0}"
 HTTP_PORT="${TAR1090_PORT:-8080}"
 BEAST_PORT="${BEAST_PORT:-30005}"
-ADSB_LAT="${ADSB_LAT-40.4722}"
-ADSB_LON="${ADSB_LON--3.5608}"
-TAR1090_ZOOM="${TAR1090_ZOOM:-9}"
+ADSB_LAT="${ADSB_LAT-57.0086}"
+ADSB_LON="${ADSB_LON-9.9350}"
+TAR1090_ZOOM="${TAR1090_ZOOM:-8}"
 
 if command -v docker >/dev/null 2>&1; then
     ENGINE="docker"
@@ -59,7 +60,7 @@ case "${CMD}" in
         "${ENGINE}" run -d \
             --name "${CONTAINER_NAME}" \
             --restart unless-stopped \
-            -p "${HTTP_PORT}:80" \
+            -p "${BIND_HOST}:${HTTP_PORT}:80" \
             --add-host=host.docker.internal:host-gateway \
             -e TZ=UTC \
             -e BEASTHOST=host.docker.internal \
@@ -71,7 +72,7 @@ case "${CMD}" in
             --tmpfs /run:exec,size=64M \
             --tmpfs /var/log \
             "${IMAGE}"
-        echo "Started ${CONTAINER_NAME} -> http://localhost:${HTTP_PORT} (reading Beast TCP from host:${BEAST_PORT})"
+        echo "Started ${CONTAINER_NAME} -> http://${BIND_HOST}:${HTTP_PORT} (reading Beast TCP from host:${BEAST_PORT})"
         ;;
     *)
         echo "Usage: $(basename "$0") [start|stop|logs]" >&2

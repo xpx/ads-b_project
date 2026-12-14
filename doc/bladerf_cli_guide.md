@@ -4,18 +4,70 @@ Complete usage guide for `host/bladerf_adsb/cli.py` — the host runtime, live R
 
 ---
 
+## Quick Start: Live RF + CSV Logging + `tar1090`
+
+End-to-end commands to bring up the live 1090 MHz RF receiver with CSV logging, Beast TCP (`:30005`), live control socket (`:30099`), and the `adsb-tar1090` web map (`http://localhost:8080`).
+
+> **Auto-loading FPGA bitstream:** `adsb-bladerf` bundles the hardware-verified `adsb_more1090x115` bitstream (`host/bladerf_adsb/bitstreams/adsb_more1090x115.rbf.gz`) and automatically loads it on startup if the bladeRF FPGA is unconfigured (e.g. after power-cycle / USB reconnect) or running a different image. If our ADS-B bitstream is already loaded and PLL-locked, startup skips reprogramming.
+
+1. **Activate the virtual environment** (run `uv sync` once so `adsb-bladerf` is installed in `.venv/bin/`):
+   ```bash
+   source .venv/bin/activate
+   ```
+
+2. **Start the persistent live RF receiver daemon** (`+4m` LO profile, `60 dB` gain, timestamped CSV log):
+   ```bash
+   adsb-bladerf run \
+     --mode rf \
+     --lo-profile +4m \
+     --gain 60 \
+     --beast-listen 0.0.0.0:30005 \
+     --ctrl-listen 127.0.0.1:30099 \
+     --csv "logs/rf_adsb_$(date +%Y%m%d_%H%M)_p4m_g60.csv" \
+     --quiet
+   ```
+   *(Omit `--quiet` to also stream decoded frames to stdout. Override auto-loading with `--bitstream <path>`, `--reload-fpga`, or `--no-auto-load`.)*
+
+3. **Start `adsb-tar1090`** (bound on `0.0.0.0:8080`, default receiver location `57.0086, 9.9350`, zoom `8`):
+   ```bash
+   ./docker/run_tar1090.sh start
+
+   # Or global CPR mode (no fixed site pin / no --max-range filter)
+   ADSB_LAT="" ADSB_LON="" TAR1090_ZOOM=5 ./docker/run_tar1090.sh start
+   ```
+
+4. **Monitor or stop cleanly** (from a second terminal with `.venv` activated):
+   ```bash
+   adsb-bladerf ctl status          # Check FPGA lock, noise floor, frame/drop counters
+   ./docker/run_tar1090.sh logs     # Verify readsb Beast TCP connection
+   adsb-bladerf ctl stop            # Gracefully stop the receiver daemon
+   ./docker/run_tar1090.sh stop     # Stop and remove the tar1090 container
+   ```
+
+---
+
 ## 1. Invocation & Environment
 
-You can run the CLI either via the installed entry point (after `uv sync`) or directly as a Python module:
+Activate the project virtual environment (after a one-time `uv sync`) to use `adsb-bladerf`, or invoke the Python module directly:
 
 ```bash
+source .venv/bin/activate
 adsb-bladerf <subcommand> [options]
 # or without re-syncing entry points:
-.venv/bin/python -m host.bladerf_adsb.cli <subcommand> [options]
+python -m host.bladerf_adsb.cli <subcommand> [options]
 ```
 
 **Global option (before `<subcommand>`):**
 - `--device <spec>` — Optional `libbladeRF` device specifier (e.g. `*:serial=0598...`). Omit to open the first attached bladeRF.
+
+**Automatic Bitstream Resolution (`run`, `rf`, `rf-verify`, `sigmf`, `selftest`, `load`):**
+When the FPGA needs programming (unconfigured, mismatched `SHELL_ID`/`CORE_BUILD_ID`, PLL unlocked, or `--reload-fpga`), bitstreams (`.rbf` or `.rbf.gz`) are resolved in priority order:
+1. Explicit `--bitstream <path>` CLI argument
+2. `ADSB_BLADERF_BITSTREAM` environment variable
+3. Local Quartus build output `build/bladerf_x115/out/adsb_more1090x115.rbf` (if present)
+4. Bundled package bitstream `host/bladerf_adsb/bitstreams/adsb_more1090x115.rbf.gz`
+
+Pass `--no-auto-load` to disable automatic FPGA programming on startup, or `--reload-fpga` to force a fresh load.
 
 **Library & Hardware Requirements:**
 - **`libbladeRF.so.2`:** Resolved in order from `BLADERF_LIB_PATH`, system library search path, or locally built `build/bladerf_x115/libbladerf_build/output/libbladeRF.so.2`.
@@ -49,10 +101,11 @@ adsb-bladerf <subcommand> [options]
 ## 3. Subcommand Reference
 
 ### 3.1 `load` — Program FPGA Bitstream & Verify IDs
-Loads an `.rbf` bitstream into the Cyclone IV E FPGA and verifies `SHELL_ID = 0x42524631` (`"BRF1"`), `CORE_BUILD_ID = 0x41445342` (`"ADSB"`), and `128 MHz` PLL lock.
+Loads an `.rbf` or `.rbf.gz` bitstream into the Cyclone IV E FPGA and verifies `SHELL_ID = 0x42524631` (`"BRF1"`), `CORE_BUILD_ID = 0x41445342` (`"ADSB"`), and `128 MHz` PLL lock. Omit the path argument to load the default resolved bitstream (local build or bundled package image).
 
 ```bash
-adsb-bladerf load build/bladerf_x115/out/adsb_more1090x115.rbf
+adsb-bladerf load                                               # Default local build or bundled image
+adsb-bladerf load build/bladerf_x115/out/adsb_more1090x115.rbf  # Explicit .rbf or .rbf.gz path
 ```
 
 ### 3.2 `selftest` — Automated 5-Stage Hardware Self-Test
@@ -84,6 +137,7 @@ adsb-bladerf rf \
 ```
 
 **Options:**
+- `--bitstream <path>`, `--reload-fpga`, `--no-auto-load` — Override automatic FPGA bitstream loading on startup
 - `--lo-profile {+4m,-4m,+500k,direct8m}` (default `+4m`)
 - `--gain <dB>` (default `60`)
 - `--rf-lshift <0..4>` — 12→16-bit alignment shift (default `4`)
@@ -156,6 +210,7 @@ adsb-bladerf rf-verify --tap-mode snapshot --plot logs/snap.png --no-ref
 ```
 
 **Options:**
+- `--bitstream <path>`, `--reload-fpga`, `--no-auto-load` — Override automatic FPGA bitstream loading on startup
 - `--lo-profile`, `--gain`, `--rf-lshift` — RF preset (defaults `+4m`, `60 dB`, `4`)
 - `--tap-mode {continuous,snapshot,on-frame}` (default `continuous`)
 - `--seconds <float>` — Capture duration (default `2.0`)
@@ -188,6 +243,7 @@ adsb-bladerf sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigm
 
 **Options:**
 - `meta` — Path to `.sigmf-meta` file
+- `--bitstream <path>`, `--reload-fpga`, `--no-auto-load` — Override automatic FPGA bitstream loading on startup
 - `--sigmf-lshift <0..4>` (default `0`), `--pace-div <N>` (default `16` = `128 MHz / 16 = 8.000 Msps`), `--lo-offset-hz <Hz>` (default `0.0`)
 - `--disable-dc-notch` — Disable `±2`-bin DC notch (matches 1090.0 MHz clean captures such as Madrid)
 - `--max-seconds <float>` — Limit replay duration
@@ -213,21 +269,21 @@ adsb-bladerf csr write 0x01 0x10 32000000
 Launches Dockerized `readsb` + `tar1090` bound on `0.0.0.0:8080` (accessible on `http://localhost:8080` and LAN IPs) reading Mode-S Beast binary frames from `host.docker.internal:30005`:
 
 ```bash
-# Live RF with your receiver coordinates (enables range rings, site marker, and local surface CPR)
-ADSB_LAT=57.0086 ADSB_LON=9.9350 TAR1090_ZOOM=8 ./docker/run_tar1090.sh start
+# Default: live RF centered on receiver coordinates (57.0086, 9.9350, zoom 8, bound to 0.0.0.0:8080)
+./docker/run_tar1090.sh start
 
 # Global CPR mode (no site pin / no --max-range filter)
 ADSB_LAT="" ADSB_LON="" TAR1090_ZOOM=5 ./docker/run_tar1090.sh start
 
-# Default (centered on Madrid LEMD for Madrid SigMF replay)
-./docker/run_tar1090.sh start
+# Madrid LEMD coordinates (for Madrid SigMF HIL replay)
+ADSB_LAT=40.4722 ADSB_LON=-3.5608 TAR1090_ZOOM=9 ./docker/run_tar1090.sh start
 
 # Logs / Stop
 ./docker/run_tar1090.sh logs
 ./docker/run_tar1090.sh stop
 ```
 
-Environment overrides: `TAR1090_PORT` (default `8080`), `BEAST_PORT` (default `30005`), `ADSB_LAT`, `ADSB_LON`, `TAR1090_ZOOM`, `TAR1090_CONTAINER` (default `adsb-tar1090`).
+Environment overrides: `TAR1090_BIND` (default `0.0.0.0`), `TAR1090_PORT` (default `8080`), `BEAST_PORT` (default `30005`), `ADSB_LAT` (default `57.0086`), `ADSB_LON` (default `9.9350`), `TAR1090_ZOOM` (default `8`), `TAR1090_CONTAINER` (default `adsb-tar1090`).
 
 ---
 

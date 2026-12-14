@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import gzip
+import importlib.resources
 import os
+import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -13,6 +19,10 @@ from typing import Any, Protocol
 SHELL_ID_MAGIC = 0x42524631       # "BRF1"
 ADSB_CORE_BUILD_ID = 0x41445342   # "ADSB"
 MAILBOX_MAGIC_BYTE = 0xAD
+
+BUNDLED_BITSTREAM_NAME = "adsb_more1090x115.rbf.gz"
+BITSTREAM_ENV_VAR = "ADSB_BLADERF_BITSTREAM"
+DEFAULT_LOCAL_BITSTREAM_REL = Path("build/bladerf_x115/out/adsb_more1090x115.rbf")
 
 # CSR Banks
 BANK_CORE = 0x00
@@ -173,11 +183,89 @@ class BladeRfError(RuntimeError):
     """Error raised when a libbladeRF call returns a non-zero status code."""
 
 
+@contextmanager
+def open_bitstream_file(path: Path) -> Iterator[Path]:
+    """Yield a readable uncompressed .rbf path, transparently decompressing .gz files."""
+    if not path.is_file():
+        raise BladeRfError(f"FPGA bitstream file not found: {path}")
+    if path.suffix.lower() != ".gz":
+        yield path
+        return
+    tmp_path: Path | None = None
+    try:
+        with (
+            gzip.open(path, "rb") as src,
+            tempfile.NamedTemporaryFile(suffix=".rbf", delete=False) as dst,
+        ):
+            tmp_path = Path(dst.name)
+            shutil.copyfileobj(src, dst)
+        yield tmp_path
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def resolve_default_bitstream(
+    explicit_path: Path | None = None,
+    *,
+    local_build_path: Path | None = None,
+) -> Iterator[tuple[Path, str]]:
+    """Resolve the bladeRF x115 bitstream path in priority order.
+
+    1. Explicit CLI ``--bitstream`` path
+    2. ``ADSB_BLADERF_BITSTREAM`` environment variable
+    3. Local Quartus build output ``build/bladerf_x115/out/adsb_more1090x115.rbf``
+    4. Bundled package bitstream ``host/bladerf_adsb/bitstreams/adsb_more1090x115.rbf.gz``
+    """
+    if explicit_path is not None:
+        if not explicit_path.is_file():
+            raise BladeRfError(f"Specified FPGA bitstream not found: {explicit_path}")
+        yield explicit_path, str(explicit_path)
+        return
+
+    env_val = os.environ.get(BITSTREAM_ENV_VAR, "").strip()
+    if env_val:
+        env_path = Path(env_val)
+        if not env_path.is_file():
+            raise BladeRfError(
+                f"FPGA bitstream from {BITSTREAM_ENV_VAR} not found: {env_path}"
+            )
+        yield env_path, f"{env_path} ({BITSTREAM_ENV_VAR})"
+        return
+
+    local_cand = (
+        local_build_path
+        if local_build_path is not None
+        else Path(__file__).resolve().parents[2] / DEFAULT_LOCAL_BITSTREAM_REL
+    )
+    if local_cand.is_file():
+        yield local_cand, str(local_cand)
+        return
+
+    try:
+        res = importlib.resources.files("host.bladerf_adsb.bitstreams").joinpath(
+            BUNDLED_BITSTREAM_NAME
+        )
+    except ModuleNotFoundError as exc:
+        raise BladeRfError(
+            "No FPGA bitstream found (no local build output and bundled bitstreams package missing)."
+        ) from exc
+
+    if not res.is_file():
+        raise BladeRfError(
+            f"Bundled FPGA bitstream {BUNDLED_BITSTREAM_NAME!r} not found in package."
+        )
+    with importlib.resources.as_file(res) as bundled_path:
+        yield bundled_path, f"bundled:{BUNDLED_BITSTREAM_NAME}"
+
+
 class BladeRfBackend(Protocol):
     """Abstract libbladeRF interface (implemented by CtypesBladeRfBackend and test mocks)."""
 
     def open(self, device_spec: str | None = None) -> None: ...
     def close(self) -> None: ...
+    def is_fpga_configured(self) -> bool: ...
     def load_fpga(self, rbf_path: Path) -> None: ...
     def set_frequency(self, channel: int, freq_hz: int) -> None: ...
     def set_sample_rate(self, channel: int, rate_hz: int) -> int: ...
@@ -259,6 +347,10 @@ class CtypesBladeRfBackend:
 
         L.bladerf_load_fpga.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         L.bladerf_load_fpga.restype = ctypes.c_int
+
+        if hasattr(L, "bladerf_is_fpga_configured"):
+            L.bladerf_is_fpga_configured.argtypes = [ctypes.c_void_p]
+            L.bladerf_is_fpga_configured.restype = ctypes.c_int
 
         L.bladerf_set_frequency.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64]
         L.bladerf_set_frequency.restype = ctypes.c_int
@@ -363,11 +455,20 @@ class CtypesBladeRfBackend:
             self._lib.bladerf_close(self._dev)
             self._dev = ctypes.c_void_p(0)
 
+    def is_fpga_configured(self) -> bool:
+        if not hasattr(self._lib, "bladerf_is_fpga_configured"):
+            return True
+        rc = int(self._lib.bladerf_is_fpga_configured(self._dev))
+        if rc < 0:
+            self._check(rc, "bladerf_is_fpga_configured")
+        return rc > 0
+
     def load_fpga(self, rbf_path: Path) -> None:
-        self._check(
-            self._lib.bladerf_load_fpga(self._dev, str(rbf_path).encode("utf-8")),
-            "bladerf_load_fpga",
-        )
+        with open_bitstream_file(rbf_path) as plain_rbf:
+            self._check(
+                self._lib.bladerf_load_fpga(self._dev, str(plain_rbf).encode("utf-8")),
+                "bladerf_load_fpga",
+            )
 
     def set_frequency(self, channel: int, freq_hz: int) -> None:
         self._check(
@@ -564,6 +665,57 @@ class AdsbBladeRfController:
             "active_mode": (status >> 2) & 0x3,
             "usb_speed_hs": bool((status >> 6) & 1),
         }
+
+    def load_bitstream(
+        self,
+        bitstream: Path | None = None,
+        *,
+        local_build_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Resolve, load, and verify the bladeRF x115 ADS-B FPGA bitstream."""
+        with (
+            resolve_default_bitstream(bitstream, local_build_path=local_build_path) as (
+                resolved_path,
+                source_desc,
+            ),
+            open_bitstream_file(resolved_path) as plain_rbf,
+        ):
+            self.backend.load_fpga(plain_rbf)
+        self._toggle = None
+        ids = self.verify_fpga_ids()
+        return {"loaded": True, "bitstream": source_desc, **ids}
+
+    def ensure_fpga_loaded(
+        self,
+        *,
+        bitstream: Path | None = None,
+        auto_load: bool = True,
+        force_reload: bool = False,
+        local_build_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Verify the ADS-B FPGA image is loaded, auto-loading if unconfigured or mismatched."""
+        if force_reload:
+            return self.load_bitstream(bitstream, local_build_path=local_build_path)
+
+        verify_err: BladeRfError | None = None
+        configured = bool(self.backend.is_fpga_configured())
+        if configured:
+            try:
+                ids = self.verify_fpga_ids()
+                if ids.get("pll_locked", False):
+                    return {"loaded": False, "bitstream": None, **ids}
+                verify_err = BladeRfError("bladeRF FPGA 128 MHz PLL is not locked")
+            except BladeRfError as exc:
+                verify_err = exc
+
+        if not auto_load:
+            if verify_err is not None:
+                raise verify_err
+            raise BladeRfError(
+                "bladeRF FPGA is not configured (omit --no-auto-load or run `adsb-bladerf load`)."
+            )
+
+        return self.load_bitstream(bitstream, local_build_path=local_build_path)
 
     def set_mode(
         self,

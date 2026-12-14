@@ -85,21 +85,21 @@ uv run pytest -v sim/tests/bladerf_x115/test_bladerf_host.py
 ./targets/bladerf_x115/build_bladerf_x115.sh --docker
 uv run python targets/bladerf_x115/check_quartus_reports.py build/bladerf_x115/out/
 
-# Host CLI (adsb-bladerf): see doc/bladerf_cli_guide.md for all options and recipes
-adsb-bladerf load build/bladerf_x115/out/adsb_more1090x115.rbf
-adsb-bladerf selftest --bitstream build/bladerf_x115/out/adsb_more1090x115.rbf
-adsb-bladerf rf --lo-profile +4m --gain 60 --beast-listen 0.0.0.0:30005 --csv logs/live.csv
+# Host CLI (adsb-bladerf): auto-loads bundled FPGA bitstream if needed; see doc/bladerf_cli_guide.md#quick-start-live-rf--csv-logging--tar1090
+source .venv/bin/activate
+adsb-bladerf run --mode rf --lo-profile +4m --gain 60 --beast-listen 0.0.0.0:30005 --ctrl-listen 127.0.0.1:30099 \
+  --csv "logs/rf_adsb_$(date +%Y%m%d_%H%M)_p4m_g60.csv" --quiet
+adsb-bladerf ctl status
+adsb-bladerf ctl snapshot --out logs/snap --plot logs/snap.png
+adsb-bladerf selftest
 adsb-bladerf rf-verify --lo-profile +4m --gain 60 --seconds 3.0 --max-sigmf-mb 100 \
   --record-sigmf logs/rf_verify --plot logs/rf_verify.png --csv logs/rf_verify.csv --quiet
 adsb-bladerf sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
   --disable-dc-notch --compare-jsonl sim/datasets/madrid_1090/madrid_cuckoo_v1.jsonl --quiet
-adsb-bladerf run --lo-profile +4m --gain 60 --beast-listen 0.0.0.0:30005 --ctrl-listen 127.0.0.1:30099 --csv logs/live.csv
-adsb-bladerf ctl --ctrl-addr 127.0.0.1:30099 status
-adsb-bladerf ctl --ctrl-addr 127.0.0.1:30099 snapshot --out logs/snap --plot logs/snap.png
 
-# Live ADS-B map (Dockerized readsb + tar1090 at http://localhost:8080 fed from Beast TCP :30005)
-ADSB_LAT="" ADSB_LON="" TAR1090_ZOOM=5 ./docker/run_tar1090.sh start
-# Or pass your coordinates for range rings: ADSB_LAT=57.0086 ADSB_LON=9.9350 TAR1090_ZOOM=8 ./docker/run_tar1090.sh start
+# Live ADS-B map (Dockerized readsb + tar1090 bound on 0.0.0.0:8080, default 57.0086/9.9350, fed from Beast TCP :30005)
+./docker/run_tar1090.sh start
+# Or global CPR mode (no site pin): ADSB_LAT="" ADSB_LON="" TAR1090_ZOOM=5 ./docker/run_tar1090.sh start
 ```
 
 ## Repository Structure

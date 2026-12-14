@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import gzip
+import hashlib
 import json
 import socket
 import struct
@@ -25,6 +27,7 @@ from host.bladerf_adsb.device import (
     ADSB_CORE_BUILD_ID,
     BANK_CORE,
     BANK_SHELL,
+    BITSTREAM_ENV_VAR,
     CORE_REG_BAND_CFG,
     CORE_REG_BUILD_ID,
     CORE_REG_CTRL,
@@ -40,6 +43,8 @@ from host.bladerf_adsb.device import (
     AdsbBladeRfController,
     BladeRfError,
     RxMode,
+    open_bitstream_file,
+    resolve_default_bitstream,
 )
 from host.bladerf_adsb.protocol import (
     RECORD_TYPE_DATA,
@@ -85,7 +90,10 @@ class MockBladeRfBackend:
 
     def __init__(self) -> None:
         self.opened = False
+        self.fpga_configured = True
         self.loaded_rbf: Path | None = None
+        self.loaded_bytes: bytes | None = None
+        self.load_count = 0
         self.rf_cfg: dict[str, int] = {}
         self.enabled: dict[int, bool] = {}
         self.gpio_dir = 0
@@ -116,8 +124,19 @@ class MockBladeRfBackend:
     def close(self) -> None:
         self.opened = False
 
+    def is_fpga_configured(self) -> bool:
+        return self.fpga_configured
+
     def load_fpga(self, rbf_path: Path) -> None:
         self.loaded_rbf = rbf_path
+        self.loaded_bytes = rbf_path.read_bytes() if rbf_path.is_file() else None
+        self.load_count += 1
+        self.fpga_configured = True
+        self.shell_regs[SHELL_REG_ID] = SHELL_ID_MAGIC
+        self.core_regs[CORE_REG_BUILD_ID] = ADSB_CORE_BUILD_ID
+        self.shell_regs[SHELL_REG_STATUS] |= 1  # PLL locked
+        self._last_toggle = 0
+        self.gpio_dir = 0
 
     def set_frequency(self, channel: int, freq_hz: int) -> None:
         self.rf_cfg["freq_hz"] = freq_hz
@@ -820,3 +839,108 @@ def test_iq_block_protocol_sigmf_writer_rf_stats_plot_and_ref_cmp(tmp_path: Path
     assert ns_rv.record_sigmf == tmp_path / "cap" and ns_rv.plot == tmp_path / "p.png"
     ns_snap = parser_cli.parse_args(["ctl", "snapshot", "--out", str(tmp_path / "s"), "--run-ref"])
     assert ns_snap.ctl_cmd == "snapshot" and ns_snap.run_ref is True
+
+
+def test_bundled_bitstream_integrity_and_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bundled .rbf.gz checksum, transparent decompression, cleanup, and resolution priority."""
+    monkeypatch.delenv(BITSTREAM_ENV_VAR, raising=False)
+    missing_local = tmp_path / "nonexistent.rbf"
+
+    # 1. Bundled fallback resolves, decompresses cleanly, matches SHA-256, and cleans up temp file
+    sha_file = (
+        Path(__file__).resolve().parents[3]
+        / "host"
+        / "bladerf_adsb"
+        / "bitstreams"
+        / "adsb_more1090x115.rbf.sha256sum"
+    )
+    expected_sha = sha_file.read_text(encoding="utf-8").strip().split()[0]
+
+    with resolve_default_bitstream(local_build_path=missing_local) as (resolved, source):
+        assert source == "bundled:adsb_more1090x115.rbf.gz"
+        assert resolved.is_file()
+        with open_bitstream_file(resolved) as plain_rbf:
+            assert plain_rbf.suffix == ".rbf"
+            assert plain_rbf != resolved
+            actual_sha = hashlib.sha256(plain_rbf.read_bytes()).hexdigest()
+            assert actual_sha == expected_sha
+        # Temp file must be deleted as soon as open_bitstream_file exits
+        assert not plain_rbf.exists()
+
+    # 2. Priority order: explicit > env var > local build > bundled
+    local_rbf = tmp_path / "local.rbf"
+    local_rbf.write_bytes(b"LOCAL_RBF")
+    env_rbf = tmp_path / "env.rbf.gz"
+    env_rbf.write_bytes(gzip.compress(b"ENV_RBF"))
+    explicit_rbf = tmp_path / "explicit.rbf"
+    explicit_rbf.write_bytes(b"EXPLICIT_RBF")
+
+    with resolve_default_bitstream(local_build_path=local_rbf) as (p, src):
+        assert p == local_rbf and src == str(local_rbf)
+
+    monkeypatch.setenv(BITSTREAM_ENV_VAR, str(env_rbf))
+    with resolve_default_bitstream(local_build_path=local_rbf) as (p, src):
+        assert p == env_rbf and BITSTREAM_ENV_VAR in src
+        with open_bitstream_file(p) as plain:
+            assert plain.read_bytes() == b"ENV_RBF"
+
+    with resolve_default_bitstream(explicit_rbf, local_build_path=local_rbf) as (p, src):
+        assert p == explicit_rbf and src == str(explicit_rbf)
+
+
+def test_ensure_fpga_loaded_and_cli_bitstream_flags(tmp_path: Path) -> None:
+    """Auto-load skips when ADS-B FPGA is ready and programs when unconfigured or mismatched."""
+    rbf_gz = tmp_path / "test_adsb.rbf.gz"
+    rbf_gz.write_bytes(gzip.compress(b"MOCK_RBF_IMAGE"))
+
+    # 1. Already configured with matching IDs + PLL lock -> skip reload
+    backend = MockBladeRfBackend()
+    ctrl = AdsbBladeRfController(backend)
+    info = ctrl.ensure_fpga_loaded(bitstream=rbf_gz)
+    assert info["loaded"] is False
+    assert info["bitstream"] is None
+    assert backend.load_count == 0
+
+    # 2. force_reload=True -> loads even when already configured
+    info_force = ctrl.ensure_fpga_loaded(bitstream=rbf_gz, force_reload=True)
+    assert info_force["loaded"] is True
+    assert backend.load_count == 1
+    assert backend.loaded_bytes == b"MOCK_RBF_IMAGE"
+
+    # 3. Unconfigured FPGA -> auto-loads when enabled, fails when auto_load=False
+    backend.fpga_configured = False
+    with pytest.raises(BladeRfError, match="not configured"):
+        ctrl.ensure_fpga_loaded(bitstream=rbf_gz, auto_load=False)
+    assert backend.load_count == 1
+
+    info_cold = ctrl.ensure_fpga_loaded(bitstream=rbf_gz, auto_load=True)
+    assert info_cold["loaded"] is True
+    assert info_cold["pll_locked"] is True
+    assert backend.load_count == 2
+
+    # 4. Wrong bitstream loaded (e.g. stock hostedx115.rbf) -> auto-reloads
+    backend.shell_regs[SHELL_REG_ID] = 0xDEADBEEF
+    with pytest.raises(BladeRfError, match="Unexpected SHELL_ID"):
+        ctrl.ensure_fpga_loaded(bitstream=rbf_gz, auto_load=False)
+    info_mismatch = ctrl.ensure_fpga_loaded(bitstream=rbf_gz, auto_load=True)
+    assert info_mismatch["loaded"] is True
+    assert backend.load_count == 3
+
+    # 5. PLL unlocked -> auto-reloads
+    backend.shell_regs[SHELL_REG_STATUS] &= ~1
+    info_pll = ctrl.ensure_fpga_loaded(bitstream=rbf_gz, auto_load=True)
+    assert info_pll["loaded"] is True
+    assert info_pll["pll_locked"] is True
+    assert backend.load_count == 4
+
+    # 6. CLI parser exposes optional load arg & bitstream flags across streaming subcommands
+    parser = build_parser()
+    assert parser.parse_args(["load"]).bitstream is None
+    assert parser.parse_args(["load", str(rbf_gz)]).bitstream == rbf_gz
+    for cmd in (["run"], ["rf"], ["rf-verify"], ["sigmf", "x.sigmf-meta"], ["selftest"]):
+        ns = parser.parse_args([*cmd, "--bitstream", str(rbf_gz), "--reload-fpga", "--no-auto-load"])
+        assert ns.bitstream == rbf_gz
+        assert ns.reload_fpga is True
+        assert ns.no_auto_load is True

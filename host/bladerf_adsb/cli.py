@@ -428,26 +428,72 @@ def _open_controller(device_spec: str | None) -> tuple[BladeRfBackend, AdsbBlade
     return backend, AdsbBladeRfController(backend)
 
 
+def _ensure_fpga_or_log(
+    ctrl: AdsbBladeRfController,
+    *,
+    bitstream: Path | None = None,
+    auto_load: bool = True,
+    force_reload: bool = False,
+) -> dict[str, Any]:
+    info = ctrl.ensure_fpga_loaded(
+        bitstream=bitstream,
+        auto_load=auto_load,
+        force_reload=force_reload,
+    )
+    if info["loaded"]:
+        print(
+            f"Loaded bladeRF FPGA bitstream: {info['bitstream']} "
+            f"(SHELL_ID={info['shell_id']}, CORE_BUILD_ID={info['core_build_id']}, "
+            f"pll_locked={info['pll_locked']})",
+            file=sys.stderr,
+            flush=True,
+        )
+    return info
+
+
+def _add_bitstream_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--bitstream",
+        type=Path,
+        default=None,
+        help="Optional .rbf/.rbf.gz bitstream path override (defaults to local build or bundled image)",
+    )
+    parser.add_argument(
+        "--reload-fpga",
+        action="store_true",
+        help="Force loading the FPGA bitstream even if the ADS-B image is already programmed",
+    )
+    parser.add_argument(
+        "--no-auto-load",
+        action="store_true",
+        help="Disable automatic FPGA bitstream loading when unconfigured or mismatched",
+    )
+
+
 def run_hardware_selftest(
     ctrl: AdsbBladeRfController,
     *,
     bitstream: Path | None = None,
     skip_rf: bool = False,
+    auto_load: bool = True,
+    force_reload: bool = False,
 ) -> dict[str, Any]:
     """Run a deterministic 5-stage hardware bring-up check on bladeRF 1.0 x115."""
     stages: dict[str, dict[str, Any]] = {}
     all_passed = True
 
-    # Stage 1: Optional FPGA bitstream load + SHELL_ID / CORE_BUILD_ID / PLL lock
+    # Stage 1: Optional/auto FPGA bitstream load + SHELL_ID / CORE_BUILD_ID / PLL lock
     try:
-        if bitstream is not None:
-            ctrl.backend.load_fpga(bitstream)
-        ids = ctrl.verify_fpga_ids()
-        ok = bool(ids["pll_locked"])
+        fpga_info = ctrl.ensure_fpga_loaded(
+            bitstream=bitstream,
+            auto_load=auto_load,
+            force_reload=force_reload or (bitstream is not None),
+        )
+        ok = bool(fpga_info["pll_locked"])
         stages["fpga_ids"] = {
             "passed": ok,
-            "loaded_bitstream": str(bitstream) if bitstream is not None else None,
-            **ids,
+            "loaded_bitstream": fpga_info["bitstream"],
+            **{k: v for k, v in fpga_info.items() if k not in ("loaded", "bitstream")},
         }
     except Exception as exc:
         ok = False
@@ -832,20 +878,21 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     # load
-    p_load = sub.add_parser("load", help="Load .rbf bitstream and verify SHELL_ID + BUILD_ID")
-    p_load.add_argument("bitstream", type=Path, help="Path to adsb_more1090x115.rbf")
+    p_load = sub.add_parser("load", help="Load .rbf/.rbf.gz bitstream and verify SHELL_ID + BUILD_ID")
+    p_load.add_argument(
+        "bitstream",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="Path to adsb_more1090x115.rbf[.gz] (defaults to local build or bundled image)",
+    )
 
     # selftest
     p_st = sub.add_parser(
         "selftest",
         help="Run automated 5-stage hardware self-test (IDs, CSR, synthetic Mode 2 HIL, raw IQ, RF)",
     )
-    p_st.add_argument(
-        "--bitstream",
-        type=Path,
-        default=None,
-        help="Optional .rbf bitstream to load before running self-test",
-    )
+    _add_bitstream_args(p_st)
     p_st.add_argument(
         "--skip-rf",
         action="store_true",
@@ -854,6 +901,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # rf
     p_rf = sub.add_parser("rf", help="Run live 1090 MHz RF ADS-B reception")
+    _add_bitstream_args(p_rf)
     p_rf.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+4m")
     p_rf.add_argument("--gain", type=int, default=60, help="LMS6002D manual RX gain (dB)")
     p_rf.add_argument("--rf-lshift", type=int, default=4, help="12->16 bit left shift (0..4)")
@@ -887,6 +935,7 @@ def build_parser() -> argparse.ArgumentParser:
         "rf-verify",
         help="Simultaneous live RF post-DDC IQ capture + on-target decode vs reference comparison",
     )
+    _add_bitstream_args(p_rv)
     p_rv.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+4m")
     p_rv.add_argument("--gain", type=int, default=60, help="LMS6002D manual RX gain (dB)")
     p_rv.add_argument("--rf-lshift", type=int, default=4, help="12->16 bit left shift (0..4)")
@@ -920,6 +969,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # sigmf
     p_sig = sub.add_parser("sigmf", help="Stream a local 8 Msps SigMF file into bladeRF FPGA")
+    _add_bitstream_args(p_sig)
     p_sig.add_argument("meta", type=Path, help="Path to .sigmf-meta file")
     p_sig.add_argument("--sigmf-lshift", type=int, default=0, help="Sample left shift (0..4)")
     p_sig.add_argument("--pace-div", type=int, default=16, help="aclk cycles per sample (16=8 Msps)")
@@ -968,6 +1018,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run (persistent daemon)
     p_run = sub.add_parser("run", help="Persistent receiver owning USB handle + live control socket")
+    _add_bitstream_args(p_run)
     p_run.add_argument("--mode", choices=("rf", "raw"), default="rf")
     p_run.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+4m")
     p_run.add_argument("--gain", type=int, default=60)
@@ -1099,11 +1150,14 @@ def main(argv: list[str] | None = None) -> int:
     backend, ctrl = _open_controller(args.device)
     try:
         if args.command == "load":
-            backend.load_fpga(args.bitstream)
-            ids = ctrl.verify_fpga_ids()
+            info = ctrl.load_bitstream(args.bitstream)
             print(
                 json.dumps(
-                    {"loaded": str(args.bitstream), "device": backend.device_info(), **ids},
+                    {
+                        "loaded": info["bitstream"],
+                        "device": backend.device_info(),
+                        **{k: v for k, v in info.items() if k not in ("loaded", "bitstream")},
+                    },
                     indent=2,
                 )
             )
@@ -1114,6 +1168,8 @@ def main(argv: list[str] | None = None) -> int:
                 ctrl,
                 bitstream=args.bitstream,
                 skip_rf=args.skip_rf,
+                auto_load=not args.no_auto_load,
+                force_reload=args.reload_fpga,
             )
             print(json.dumps(report, indent=2))
             return 0 if report["passed"] else 1
@@ -1130,6 +1186,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "rf-verify":
+            _ensure_fpga_or_log(
+                ctrl,
+                bitstream=args.bitstream,
+                auto_load=not args.no_auto_load,
+                force_reload=args.reload_fpga,
+            )
             sinks = FrameSinkMux(
                 jsonl_path=args.jsonl,
                 csv_path=args.csv,
@@ -1158,6 +1220,12 @@ def main(argv: list[str] | None = None) -> int:
                 sinks.close()
 
         if args.command == "sigmf":
+            _ensure_fpga_or_log(
+                ctrl,
+                bitstream=args.bitstream,
+                auto_load=not args.no_auto_load,
+                force_reload=args.reload_fpga,
+            )
             sinks = FrameSinkMux(
                 jsonl_path=args.jsonl,
                 csv_path=args.csv,
@@ -1264,7 +1332,12 @@ def main(argv: list[str] | None = None) -> int:
                 else None
             )
             try:
-                ctrl.verify_fpga_ids()
+                _ensure_fpga_or_log(
+                    ctrl,
+                    bitstream=args.bitstream,
+                    auto_load=not args.no_auto_load,
+                    force_reload=args.reload_fpga,
+                )
 
                 def _apply_initial_mode() -> None:
                     if args.command == "rf" or args.mode == "rf":
