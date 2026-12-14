@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import socket
 import struct
@@ -13,6 +14,7 @@ import numpy as np
 import pytest
 
 from host.bladerf_adsb.cli import (
+    CSV_COLUMNS,
     FrameSinkMux,
     PersistentReceiverDaemon,
     build_parser,
@@ -46,12 +48,20 @@ from host.bladerf_adsb.protocol import (
     BeastTcpClient,
     BeastTcpServer,
     FpgaHeartbeatRecord,
+    FpgaIqBlockRecord,
     FpgaPacketRecord,
     FpgaStreamParser,
     encode_avr_frame,
     encode_beast_frame,
     pack_fpga_record,
+    pack_iq_block_record,
     toa_to_mlat_12mhz,
+)
+from host.bladerf_adsb.rf_debug import (
+    SigMfIqWriter,
+    analyze_iq_samples,
+    run_reference_comparison,
+    save_rf_diagnostic_plot,
 )
 from host.bladerf_adsb.sigmf_streamer import (
     DEFAULT_CHUNK_SAMPLES,
@@ -638,3 +648,175 @@ def test_run_hardware_selftest_pass_skip_rf_and_fail(tmp_path: Path) -> None:
     rep_fail = run_hardware_selftest(ctrl, skip_rf=True)
     assert rep_fail["passed"] is False
     assert rep_fail["stages"]["sigmf_hil"]["passed"] is False
+
+
+def test_frame_sink_csv_logging_and_cli_args(tmp_path: Path) -> None:
+    csv_path = tmp_path / "logs" / "rf_frames.csv"
+    fr = _sample_frame()
+
+    sinks1 = FrameSinkMux(csv_path=csv_path, quiet=True)
+    try:
+        sinks1.emit(fr)
+    finally:
+        sinks1.close()
+
+    # Re-opening same CSV path must append without duplicating header
+    sinks2 = FrameSinkMux(csv_path=csv_path, quiet=True)
+    try:
+        sinks2.emit(fr)
+    finally:
+        sinks2.close()
+
+    with csv_path.open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    assert len(rows) == 3
+    assert tuple(rows[0]) == CSV_COLUMNS
+    for row in rows[1:]:
+        rec = dict(zip(CSV_COLUMNS, row, strict=True))
+        assert rec["df"] == "17"
+        assert rec["icao"] == fr.icao_hex
+        assert rec["err_bits"] == "1"
+        assert rec["icao_hit"] == "1"
+        assert float(rec["cn0_dbhz"]) == pytest.approx(75.5, abs=1e-3)
+        assert float(rec["freq_hz"]) == pytest.approx(12345.0, abs=1.0)
+        assert rec["payload"] == fr.payload_hex
+
+    parser = build_parser()
+    ns_rf = parser.parse_args(["rf", "--csv", str(csv_path), "--beast-listen", "0.0.0.0:30005"])
+    assert ns_rf.csv == csv_path
+    ns_run = parser.parse_args(["run", "--csv", str(csv_path), "--rf-lshift", "3"])
+    assert ns_run.csv == csv_path
+    assert ns_run.rf_lshift == 3
+
+
+def test_iq_block_protocol_sigmf_writer_rf_stats_plot_and_ref_cmp(tmp_path: Path) -> None:
+    # 1. Verify REC_IQ_BLOCK parsing, CRC-32 resync, and interleaving with REC_DATA + REC_HB
+    fr = _sample_frame()
+    iq_a = np.arange(507 * 2, dtype="<i2").reshape(507, 2)
+    iq_b = (np.arange(80 * 2, dtype="<i2") - 50).reshape(80, 2)
+    blk_a = pack_iq_block_record(
+        iq_a.tobytes(), rec_seq=10, active_mode=1, tap_mode=2, first_sample_cnt=1000
+    )
+    blk_b = pack_iq_block_record(
+        iq_b.tobytes(), rec_seq=11, active_mode=1, tap_mode=2, first_sample_cnt=1507
+    )
+    bad_blk = bytearray(blk_a)
+    bad_blk[32] ^= 0x55
+    pkt = pack_fpga_record(RECORD_TYPE_DATA, rec_seq=12, active_mode=1, frame=fr)
+    hb = pack_fpga_record(RECORD_TYPE_HEARTBEAT, rec_seq=13, active_mode=1, shell_sample_cnt=2000)
+
+    blob = bytes(bad_blk) + blk_a + pkt + blk_b + hb
+    parser = FpgaStreamParser()
+    recs = []
+    for i in range(0, len(blob), 113):
+        recs.extend(parser.feed(blob[i : i + 113]))
+
+    assert parser.crc_errors == 1
+    assert parser.iq_blocks_ok == 2
+    assert parser.iq_samples_ok == 587
+    assert parser.records_ok == 1
+    assert parser.heartbeats_ok == 1
+    iq_recs = [r for r in recs if isinstance(r, FpgaIqBlockRecord)]
+    assert len(iq_recs) == 2
+    assert iq_recs[0].first_sample_cnt == 1000 and iq_recs[0].tap_mode == 2
+    assert np.array_equal(np.frombuffer(iq_recs[0].samples_bytes, dtype="<i2").reshape(-1, 2), iq_a)
+    assert np.array_equal(np.frombuffer(iq_recs[1].samples_bytes, dtype="<i2").reshape(-1, 2), iq_b)
+
+    # 2. Verify SigMfIqWriter writes valid SigMF and tracks sample gaps
+    writer = SigMfIqWriter(tmp_path / "rec_test")
+    writer.write_block(iq_recs[0])
+    # Inject a gap of 100 samples
+    gapped = FpgaIqBlockRecord(
+        rec_seq=14,
+        active_mode=1,
+        tap_mode=1,
+        shell_flags=3,
+        first_sample_cnt=1607,
+        num_samples=80,
+        samples_bytes=iq_b.tobytes(),
+    )
+    writer.write_block(gapped)
+    info = writer.close()
+    assert info["total_samples"] == 587
+    assert info["gap_count"] == 1
+    assert info["total_dropped_samples"] == 100
+    assert info["capped"] is False
+    assert Path(info["meta_path"]).is_file() and Path(info["data_path"]).is_file()
+
+    # 2b. Verify max_bytes safety cap cleanly truncates, closes .sigmf-meta, and returns False
+    capped_writer = SigMfIqWriter(tmp_path / "rec_capped", max_bytes=400)
+    assert capped_writer.write_block(iq_recs[0]) is False
+    assert capped_writer.write_block(iq_recs[1]) is False
+    cap_info = capped_writer.close()
+    assert cap_info["capped"] is True
+    assert cap_info["bytes_written"] == 400
+    assert cap_info["total_samples"] == 100
+    assert Path(cap_info["data_path"]).stat().st_size == 400
+
+    # 3. Verify analyze_iq_samples, 4-panel PNG plot, and FPGA-vs-reference comparison on synthetic DF17
+    meta_path, _specs, golden_frames = synthesize_selftest_sigmf(tmp_path / "synth_rf")
+    assert len(golden_frames) == 3
+    iq_synth = np.fromfile(meta_path.with_suffix(".sigmf-data"), dtype="<i2").reshape(-1, 2)
+    stats = analyze_iq_samples(iq_synth, fs_hz=8_000_000.0)
+    assert stats["num_samples"] == len(iq_synth)
+    assert stats["burst_candidates_10db"] >= 3
+    assert stats["clip_samples"] == 0
+
+    png_path = save_rf_diagnostic_plot(
+        iq_synth, 8_000_000.0, tmp_path / "diag.png", stats, fpga_frames=golden_frames
+    )
+    assert png_path.is_file() and png_path.stat().st_size > 10_000
+
+    # Shift FPGA frame TOAs by an arbitrary first_sample_cnt=50000 to verify exact rebasing
+    offset_scnt = 50_000
+    shifted_fpga = [
+        DecodedFrame(
+            payload_112=f.payload_112,
+            err_bits=f.err_bits,
+            df=f.df,
+            icao_hit=f.icao_hit,
+            shift_ambig=f.shift_ambig,
+            iq_ovf=f.iq_ovf,
+            trig_ovf=f.trig_ovf,
+            toa_samples_uq48_16=f.toa_samples_uq48_16 + (offset_scnt << 16),
+            freq_norm_q1_31=f.freq_norm_q1_31,
+            cn0_dbhz_q8_8=f.cn0_dbhz_q8_8,
+            seq_num=f.seq_num,
+        )
+        for f in golden_frames
+    ]
+    cmp = run_reference_comparison(
+        meta_path,
+        shifted_fpga,
+        first_sample_cnt=offset_scnt,
+        enable_dc_notch=False,
+        include_float_ref=True,
+        include_more1090=False,
+    )
+    assert cmp["python_golden"]["matched"] == 3
+    assert cmp["python_golden"]["toa_rms_ns"] == pytest.approx(0.0, abs=0.01)
+    assert cmp["float_reference"]["matched"] == 3
+
+    # 4. Verify CLI parser for rf-verify, --record-sigmf, and ctl snapshot
+    parser_cli = build_parser()
+    ns_rv = parser_cli.parse_args(
+        [
+            "rf-verify",
+            "--lo-profile",
+            "+4m",
+            "--gain",
+            "58",
+            "--tap-mode",
+            "continuous",
+            "--seconds",
+            "3.5",
+            "--record-sigmf",
+            str(tmp_path / "cap"),
+            "--plot",
+            str(tmp_path / "p.png"),
+        ]
+    )
+    assert ns_rv.lo_profile == "+4m" and ns_rv.gain == 58 and ns_rv.tap_mode == "continuous"
+    assert ns_rv.record_sigmf == tmp_path / "cap" and ns_rv.plot == tmp_path / "p.png"
+    ns_snap = parser_cli.parse_args(["ctl", "snapshot", "--out", str(tmp_path / "s"), "--run-ref"])
+    assert ns_snap.ctl_cmd == "snapshot" and ns_snap.run_ref is True

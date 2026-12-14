@@ -19,9 +19,13 @@ logger = logging.getLogger(__name__)
 ADSB_RECORD_MAGIC = 0x41445342  # "ADSB"
 RECORD_TYPE_DATA = 0x01
 RECORD_TYPE_HEARTBEAT = 0x02
+RECORD_TYPE_IQ_BLOCK = 0x03
 RECORD_WORDS = 16
 RECORD_BYTES = RECORD_WORDS * 4
+IQ_BLOCK_MAX_SAMPLES = 1015
+IQ_BLOCK_HDR_BYTES = 16
 
+_PACK_4U32 = struct.Struct("<4I")
 _PACK_15U32 = struct.Struct("<15I")
 _PACK_16U32 = struct.Struct("<16I")
 
@@ -55,6 +59,19 @@ class FpgaHeartbeatRecord:
     pkt_drop_cnt: int
     ddc_enable: bool
     pll_locked: bool
+
+
+@dataclass(frozen=True)
+class FpgaIqBlockRecord:
+    """Validated variable-length post-DDC IQ block record (RECORD_TYPE_IQ_BLOCK = 0x03)."""
+
+    rec_seq: int
+    active_mode: int
+    tap_mode: int
+    shell_flags: int
+    first_sample_cnt: int
+    num_samples: int
+    samples_bytes: bytes
 
 
 def compute_record_crc32(words_0_to_14: Iterable[int]) -> int:
@@ -111,6 +128,36 @@ def pack_fpga_record(
     return _PACK_16U32.pack(*words15, crc)
 
 
+def pack_iq_block_record(
+    samples_bytes: bytes,
+    *,
+    rec_seq: int = 0,
+    active_mode: int = 1,
+    tap_mode: int = 1,
+    shell_flags: int = 0x3,
+    first_sample_cnt: int = 0,
+) -> bytes:
+    """Pack a variable-length REC_IQ_BLOCK (0x03) record with valid magic and IEEE 802.3 CRC-32."""
+    if len(samples_bytes) == 0 or (len(samples_bytes) % 4) != 0:
+        raise ValueError("samples_bytes must be a non-empty multiple of 4 bytes (ci16_le)")
+    num_samples = len(samples_bytes) // 4
+    if num_samples > IQ_BLOCK_MAX_SAMPLES:
+        raise ValueError(f"num_samples {num_samples} exceeds IQ_BLOCK_MAX_SAMPLES ({IQ_BLOCK_MAX_SAMPLES})")
+    w0 = ADSB_RECORD_MAGIC
+    w1 = (
+        (RECORD_TYPE_IQ_BLOCK << 24)
+        | ((tap_mode & 0x3) << 22)
+        | ((active_mode & 0x3) << 20)
+        | ((shell_flags & 0xF) << 16)
+        | (rec_seq & 0xFFFF)
+    )
+    w2 = first_sample_cnt & 0xFFFFFFFF
+    w3 = ((num_samples & 0xFFFF) << 16) | ((first_sample_cnt >> 32) & 0xFFFF)
+    body = _PACK_4U32.pack(w0, w1, w2, w3) + samples_bytes
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    return body + struct.pack("<I", crc)
+
+
 class FpgaStreamParser:
     """Self-synchronizing parser for 32-bit little-endian USB RX streams from bladeRF x115."""
 
@@ -119,6 +166,8 @@ class FpgaStreamParser:
         self._buf = bytearray()
         self.records_ok: int = 0
         self.heartbeats_ok: int = 0
+        self.iq_blocks_ok: int = 0
+        self.iq_samples_ok: int = 0
         self.crc_errors: int = 0
         self.padding_words_skipped: int = 0
         self.resync_bytes_skipped: int = 0
@@ -126,10 +175,12 @@ class FpgaStreamParser:
     def reset(self) -> None:
         self._buf.clear()
 
-    def feed(self, data: bytes | bytearray | memoryview) -> list[FpgaPacketRecord | FpgaHeartbeatRecord]:
+    def feed(
+        self, data: bytes | bytearray | memoryview
+    ) -> list[FpgaPacketRecord | FpgaHeartbeatRecord | FpgaIqBlockRecord]:
         """Feed raw bytes from bladerf_sync_rx() and return all validated records."""
         self._buf.extend(data)
-        out: list[FpgaPacketRecord | FpgaHeartbeatRecord] = []
+        out: list[FpgaPacketRecord | FpgaHeartbeatRecord | FpgaIqBlockRecord] = []
 
         # Keep scanning on 4-byte word boundaries (and byte-level resync if misaligned)
         pos = 0
@@ -157,6 +208,61 @@ class FpgaStreamParser:
                 pos = found
                 continue
 
+            if pos + 8 > n:
+                break
+
+            w1 = struct.unpack_from("<I", buf, pos + 4)[0]
+            rec_type = (w1 >> 24) & 0xFF
+
+            if rec_type == RECORD_TYPE_IQ_BLOCK:
+                if pos + IQ_BLOCK_HDR_BYTES > n:
+                    break
+                _, _, w2, w3 = _PACK_4U32.unpack_from(buf, pos)
+                num_samples = (w3 >> 16) & 0xFFFF
+                if num_samples == 0 or num_samples > IQ_BLOCK_MAX_SAMPLES:
+                    self.crc_errors += 1
+                    pos += 4
+                    continue
+                total_bytes = IQ_BLOCK_HDR_BYTES + (num_samples * 4) + 4
+                if pos + total_bytes > n:
+                    # Wait for remaining bytes of this IQ block
+                    break
+                expected_crc = (
+                    zlib.crc32(memoryview(buf)[pos : pos + total_bytes - 4]) & 0xFFFFFFFF
+                )
+                got_crc = struct.unpack_from("<I", buf, pos + total_bytes - 4)[0]
+                if got_crc != expected_crc:
+                    self.crc_errors += 1
+                    pos += 4
+                    continue
+
+                tap_mode = (w1 >> 22) & 0x3
+                active_mode = (w1 >> 20) & 0x3
+                shell_flags = (w1 >> 16) & 0xF
+                rec_seq = w1 & 0xFFFF
+                first_scnt = ((w3 & 0xFFFF) << 32) | w2
+                samples_bytes = bytes(buf[pos + IQ_BLOCK_HDR_BYTES : pos + total_bytes - 4])
+                out.append(
+                    FpgaIqBlockRecord(
+                        rec_seq=rec_seq,
+                        active_mode=active_mode,
+                        tap_mode=tap_mode,
+                        shell_flags=shell_flags,
+                        first_sample_cnt=first_scnt,
+                        num_samples=num_samples,
+                        samples_bytes=samples_bytes,
+                    )
+                )
+                self.iq_blocks_ok += 1
+                self.iq_samples_ok += num_samples
+                pos += total_bytes
+                continue
+
+            if rec_type not in (RECORD_TYPE_DATA, RECORD_TYPE_HEARTBEAT):
+                self.crc_errors += 1
+                pos += 4
+                continue
+
             if pos + RECORD_BYTES > n:
                 # Wait for more bytes to complete the 64-byte record
                 break
@@ -169,7 +275,6 @@ class FpgaStreamParser:
                 pos += 4
                 continue
 
-            rec_type = (words[1] >> 24) & 0xFF
             active_mode = (words[1] >> 20) & 0x0F
             shell_flags = (words[1] >> 16) & 0x0F
             rec_seq = words[1] & 0xFFFF
@@ -197,7 +302,7 @@ class FpgaStreamParser:
                     )
                 )
                 self.records_ok += 1
-            elif rec_type == RECORD_TYPE_HEARTBEAT:
+            else:
                 sample_cnt = ((words[12] & 0xFFFF) << 32) | w10
                 out.append(
                     FpgaHeartbeatRecord(
@@ -213,10 +318,6 @@ class FpgaStreamParser:
                     )
                 )
                 self.heartbeats_ok += 1
-            else:
-                self.crc_errors += 1
-                pos += 4
-                continue
 
             pos += RECORD_BYTES
 

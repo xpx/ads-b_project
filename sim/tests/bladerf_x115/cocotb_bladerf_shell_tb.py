@@ -29,6 +29,8 @@ from host.bladerf_adsb.device import (
     CORE_REG_LO_OFFSET_Q1_31,
     MAILBOX_MAGIC_BYTE,
     SHELL_ID_MAGIC,
+    SHELL_REG_CNT_IQ_BLK_SENT,
+    SHELL_REG_CNT_IQ_DROP,
     SHELL_REG_CNT_PKT_SENT,
     SHELL_REG_CNT_RF_OVF,
     SHELL_REG_CNT_SIGMF_SAMPLES,
@@ -39,7 +41,7 @@ from host.bladerf_adsb.device import (
     SHELL_REG_SIGMF_PACE,
     SHELL_REG_STATUS,
 )
-from host.bladerf_adsb.protocol import FpgaPacketRecord, FpgaStreamParser
+from host.bladerf_adsb.protocol import FpgaIqBlockRecord, FpgaPacketRecord, FpgaStreamParser
 from sim.golden_model.config import ModelConfig, RuntimeCsr
 from sim.golden_model.pipeline import AdsbRxGoldenModel
 from sim.golden_model.synth import (
@@ -447,3 +449,116 @@ async def test_4_sigmf_replay_bit_exact_and_mode_switch(dut) -> None:
     got_iq = np.frombuffer(raw_iq_bytes, dtype="<i2").reshape(-1, 2)
     assert len(got_iq) == len(test_iq), f"Expected {len(test_iq)} raw IQ samples, got {len(got_iq)}"
     assert np.array_equal(got_iq, test_iq), f"Raw IQ mismatch:\ngot={got_iq}\nexp={test_iq}"
+
+
+@cocotb.test()
+async def test_5_iq_tap_continuous_snapshot_and_on_frame(dut) -> None:
+    """Verify adsb_iq_tap in TAP_CONTINUOUS, TAP_SNAPSHOT, and TAP_ON_FRAME alongside live decode."""
+    h = ShellHarness(dut)
+    await h.start_clocks_and_reset()
+    h.start_fx3_bfm()
+    dut.fx3_rx_en.value = 1
+    dut.fx3_tx_en.value = 1
+
+    await h.csr_write(BANK_SHELL, SHELL_REG_FLUSH_CFG, 64)
+    await h.csr_write(BANK_SHELL, SHELL_REG_HB_PERIOD, 0)
+    await h.csr_write(BANK_SHELL, SHELL_REG_SIGMF_PACE, 16)
+    await h.csr_write(BANK_CORE, CORE_REG_BAND_CFG, (2 << 24) | (246 << 12) | 0)
+
+    payload = make_valid_df17_payload(np.random.default_rng(55), icao=0x4ACA0C)
+    iq16 = _synth_8msps_iq16(payload, freq_offset_hz=45_000.0, seed=55)
+
+    # --- 1. TAP_CONTINUOUS (mode=1) during Mode 2 SigMF decode ---
+    # Switch to Mode 2 with tap_mode=1 ([18:17] = 1)
+    await h.csr_write(BANK_SHELL, SHELL_REG_CTRL, (1 << 17) | (1 << 5) | 2)
+    await h.wait_mode_switch_done()
+    h.pop_rx_bytes()
+
+    for i_s, q_s in iq16:
+        h.tx_queue.append(((int(q_s) & 0xFFFF) << 16) | (int(i_s) & 0xFFFF))
+
+    for _ in range(400):
+        if not h.tx_queue:
+            break
+        await ClockCycles(dut.aclk, 512)
+    assert not h.tx_queue
+    await ClockCycles(dut.aclk, 12000)
+
+    assert await h.csr_read(BANK_SHELL, SHELL_REG_CNT_IQ_DROP) == 0
+    raw = h.pop_rx_bytes()
+    parser = FpgaStreamParser()
+    recs = parser.feed(raw)
+    assert parser.crc_errors == 0
+    pkt_recs = [r for r in recs if isinstance(r, FpgaPacketRecord)]
+    iq_recs = [r for r in recs if isinstance(r, FpgaIqBlockRecord)]
+    assert len(pkt_recs) == 1 and pkt_recs[0].frame.payload_112 == payload
+    expected_blocks = len(iq16) // 507
+    assert len(iq_recs) == expected_blocks, f"Expected {expected_blocks} IQ blocks, got {len(iq_recs)}"
+    assert await h.csr_read(BANK_SHELL, SHELL_REG_CNT_IQ_BLK_SENT) >= expected_blocks
+
+    # Verify exact first_sample_cnt continuity and bit-for-bit sample equality
+    captured_chunks = []
+    for idx, blk in enumerate(iq_recs):
+        assert blk.tap_mode == 1
+        assert blk.num_samples == 507
+        assert blk.first_sample_cnt == idx * 507
+        captured_chunks.append(np.frombuffer(blk.samples_bytes, dtype="<i2").reshape(-1, 2))
+    captured_iq = np.vstack(captured_chunks)
+    assert np.array_equal(captured_iq, iq16[: expected_blocks * 507])
+
+    # --- 2. TAP_SNAPSHOT (mode=2) CSR-triggered capture ---
+    await h.csr_write(BANK_SHELL, SHELL_REG_CTRL, (2 << 17) | (1 << 5) | 2)
+    await h.wait_mode_switch_done()
+    h.pop_rx_bytes()
+
+    snap_src = iq16[:2500]
+    for i_s, q_s in snap_src:
+        h.tx_queue.append(((int(q_s) & 0xFFFF) << 16) | (int(i_s) & 0xFFFF))
+    for _ in range(250):
+        if not h.tx_queue:
+            break
+        await ClockCycles(dut.aclk, 512)
+    # Wait > 512 * 16 = 8192 aclk cycles so u_fifo_tx completely drains into u_iq_tap
+    await ClockCycles(dut.aclk, 9500)
+
+    # Trigger snapshot via CSR bit 19 (W1P) while keeping Mode 2 + tap_mode=2
+    await h.csr_write(BANK_SHELL, SHELL_REG_CTRL, (1 << 19) | (2 << 17) | 2)
+    await ClockCycles(dut.aclk, 16000)
+
+    raw_snap = h.pop_rx_bytes()
+    p_snap = FpgaStreamParser()
+    snap_recs = [r for r in p_snap.feed(raw_snap) if isinstance(r, FpgaIqBlockRecord)]
+    assert p_snap.crc_errors == 0
+    snap_iq = np.vstack([np.frombuffer(r.samples_bytes, dtype="<i2").reshape(-1, 2) for r in snap_recs])
+    assert len(snap_iq) == len(snap_src), f"Expected {len(snap_src)} snap samples, got {len(snap_iq)}"
+    assert snap_recs[0].tap_mode == 2
+    assert snap_recs[0].first_sample_cnt == 0
+    assert np.array_equal(snap_iq, snap_src)
+
+    # --- 3. TAP_ON_FRAME (mode=3) auto-capture around decoded DF17 burst ---
+    await h.csr_write(BANK_SHELL, SHELL_REG_CTRL, (3 << 17) | (1 << 5) | 2)
+    await h.wait_mode_switch_done()
+    h.pop_rx_bytes()
+
+    for i_s, q_s in iq16:
+        h.tx_queue.append(((int(q_s) & 0xFFFF) << 16) | (int(i_s) & 0xFFFF))
+    for _ in range(400):
+        if not h.tx_queue:
+            break
+        await ClockCycles(dut.aclk, 512)
+    await ClockCycles(dut.aclk, 16000)
+
+    raw_of = h.pop_rx_bytes()
+    p_of = FpgaStreamParser()
+    of_all = p_of.feed(raw_of)
+    assert p_of.crc_errors == 0
+    of_pkts = [r for r in of_all if isinstance(r, FpgaPacketRecord)]
+    of_iqs = [r for r in of_all if isinstance(r, FpgaIqBlockRecord)]
+    assert len(of_pkts) == 1 and of_pkts[0].frame.payload_112 == payload
+    assert len(of_iqs) >= 1
+    of_samples = np.vstack([np.frombuffer(r.samples_bytes, dtype="<i2").reshape(-1, 2) for r in of_iqs])
+    assert len(of_samples) == 2048, f"Expected 2048 on-frame samples, got {len(of_samples)}"
+    sc0 = of_iqs[0].first_sample_cnt
+    assert of_iqs[0].tap_mode == 3
+    assert sc0 <= of_pkts[0].frame.toa_samples <= (sc0 + 2048)
+    assert np.array_equal(of_samples, iq16[sc0 : sc0 + 2048])

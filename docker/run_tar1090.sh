@@ -15,8 +15,8 @@ CONTAINER_NAME="${TAR1090_CONTAINER:-adsb-tar1090}"
 IMAGE="${TAR1090_IMAGE:-ghcr.io/sdr-enthusiasts/docker-tar1090:latest}"
 HTTP_PORT="${TAR1090_PORT:-8080}"
 BEAST_PORT="${BEAST_PORT:-30005}"
-ADSB_LAT="${ADSB_LAT:-40.4722}"
-ADSB_LON="${ADSB_LON:--3.5608}"
+ADSB_LAT="${ADSB_LAT-40.4722}"
+ADSB_LON="${ADSB_LON--3.5608}"
 TAR1090_ZOOM="${TAR1090_ZOOM:-9}"
 
 if command -v docker >/dev/null 2>&1; then
@@ -38,6 +38,24 @@ case "${CMD}" in
         ;;
     start)
         "${ENGINE}" rm -f "${CONTAINER_NAME}" 2>/dev/null || true
+        GEO_ARGS=()
+        if [[ -n "${ADSB_LAT}" && -n "${ADSB_LON}" ]]; then
+            GEO_ARGS+=(
+                -e "LAT=${ADSB_LAT}"
+                -e "LONG=${ADSB_LON}"
+                -e "TAR1090_DEFAULTCENTERLAT=${ADSB_LAT}"
+                -e "TAR1090_DEFAULTCENTERLON=${ADSB_LON}"
+                -e "TAR1090_DEFAULTZOOM=${TAR1090_ZOOM}"
+                -e TAR1090_SITESHOW=true
+                -e "READSB_EXTRA_ARGS=--net-beast-reduce-interval=0.25 --max-range=450"
+            )
+        else
+            GEO_ARGS+=(
+                -e "TAR1090_DEFAULTZOOM=${TAR1090_ZOOM}"
+                -e TAR1090_SITESHOW=false
+                -e "READSB_EXTRA_ARGS=--net-beast-reduce-interval=0.25"
+            )
+        fi
         "${ENGINE}" run -d \
             --name "${CONTAINER_NAME}" \
             --restart unless-stopped \
@@ -46,16 +64,10 @@ case "${CMD}" in
             -e TZ=UTC \
             -e BEASTHOST=host.docker.internal \
             -e "BEASTPORT=${BEAST_PORT}" \
-            -e "LAT=${ADSB_LAT}" \
-            -e "LONG=${ADSB_LON}" \
-            -e "TAR1090_DEFAULTCENTERLAT=${ADSB_LAT}" \
-            -e "TAR1090_DEFAULTCENTERLON=${ADSB_LON}" \
-            -e "TAR1090_DEFAULTZOOM=${TAR1090_ZOOM}" \
-            -e TAR1090_SITESHOW=true \
+            "${GEO_ARGS[@]}" \
             -e "TAR1090_PAGETITLE=bladeRF x115 FPGA ADS-B Receiver (more1090-class)" \
             -e TAR1090_ENABLE_AC_DB=true \
             -e UPDATE_TAR1090=false \
-            -e "READSB_EXTRA_ARGS=--net-beast-reduce-interval=0.25 --max-range=450" \
             --tmpfs /run:exec,size=64M \
             --tmpfs /var/log \
             "${IMAGE}"

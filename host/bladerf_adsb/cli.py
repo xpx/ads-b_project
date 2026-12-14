@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import signal
 import socket
@@ -10,6 +11,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +26,10 @@ from .device import (
     BLADERF_RX_X1,
     CORE_REG_CNT_FRAME_DROP,
     CORE_REG_LO_OFFSET_Q1_31,
+    IQ_TAP_MODE_NAMES,
     LO_PROFILES,
+    SHELL_REG_CNT_IQ_BLK_SENT,
+    SHELL_REG_CNT_IQ_DROP,
     SHELL_REG_CNT_PKT_DROP,
     SHELL_REG_CNT_SIGMF_SAMPLES,
     SHELL_REG_HB_PERIOD,
@@ -31,6 +37,7 @@ from .device import (
     BladeRfBackend,
     BladeRfError,
     CtypesBladeRfBackend,
+    IqTapMode,
     RxMode,
 )
 from .protocol import (
@@ -38,31 +45,71 @@ from .protocol import (
     BeastTcpClient,
     BeastTcpServer,
     FpgaHeartbeatRecord,
+    FpgaIqBlockRecord,
     FpgaPacketRecord,
     FpgaStreamParser,
     parse_host_port,
 )
+from .rf_debug import (
+    SigMfIqWriter,
+    analyze_iq_samples,
+    load_ci16_iq,
+    run_reference_comparison,
+    save_rf_diagnostic_plot,
+)
 from .sigmf_streamer import (
+    DEFAULT_CHUNK_SAMPLES,
     FX3_SS_BLOCK_WORDS,
     stream_sigmf_file,
     synthesize_selftest_sigmf,
 )
 
+CSV_COLUMNS: tuple[str, ...] = (
+    "utc_iso",
+    "unix_s",
+    "seq",
+    "df",
+    "icao",
+    "err_bits",
+    "icao_hit",
+    "shift_ambig",
+    "iq_ovf",
+    "trig_ovf",
+    "cn0_dbhz",
+    "freq_hz",
+    "toa_s",
+    "toa_samples",
+    "payload",
+)
+
 
 class FrameSinkMux:
-    """Routes decoded frames to console, optional JSONL, Beast TCP server/client, and AVR TCP."""
+    """Routes decoded frames to console, optional JSONL/CSV, Beast TCP server/client, and AVR TCP."""
 
     def __init__(
         self,
         *,
         jsonl_path: Path | None = None,
+        csv_path: Path | None = None,
         beast_listen: str | None = None,
         beast_connect: str | None = None,
         avr_listen: str | None = None,
         quiet: bool = False,
     ) -> None:
         self.quiet = quiet
+        if jsonl_path is not None:
+            jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         self._jsonl_file = jsonl_path.open("a", encoding="utf-8") if jsonl_path else None
+        self._csv_file = None
+        self._csv_writer: csv.writer | None = None
+        if csv_path is not None:
+            csv_path.parent.mkdir(parents=True, exist_ok=True)
+            write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+            self._csv_file = csv_path.open("a", encoding="utf-8", newline="")
+            self._csv_writer = csv.writer(self._csv_file)
+            if write_header:
+                self._csv_writer.writerow(CSV_COLUMNS)
+                self._csv_file.flush()
         self.beast_server: BeastTcpServer | None = None
         self.beast_client: BeastTcpClient | None = None
         self.avr_server: AvrTcpServer | None = None
@@ -93,6 +140,29 @@ class FrameSinkMux:
         if self._jsonl_file is not None:
             self._jsonl_file.write(json.dumps(frame.to_json_dict()) + "\n")
             self._jsonl_file.flush()
+        if self._csv_writer is not None and self._csv_file is not None:
+            now_s = time.time()
+            utc_iso = datetime.fromtimestamp(now_s, tz=UTC).isoformat(timespec="milliseconds")
+            self._csv_writer.writerow(
+                [
+                    utc_iso,
+                    f"{now_s:.6f}",
+                    frame.seq_num,
+                    frame.df,
+                    frame.icao_hex,
+                    frame.err_bits,
+                    int(frame.icao_hit),
+                    int(frame.shift_ambig),
+                    int(frame.iq_ovf),
+                    int(frame.trig_ovf),
+                    f"{frame.cn0_dbhz:.4f}",
+                    f"{frame.freq_hz:.3f}",
+                    f"{frame.toa_seconds:.9f}",
+                    f"{frame.toa_samples:.4f}",
+                    frame.payload_hex,
+                ]
+            )
+            self._csv_file.flush()
         if self.beast_server is not None:
             self.beast_server.send_frame(frame)
         if self.beast_client is not None:
@@ -109,6 +179,8 @@ class FrameSinkMux:
             self.avr_server.stop()
         if self._jsonl_file is not None:
             self._jsonl_file.close()
+        if self._csv_file is not None:
+            self._csv_file.close()
 
 
 class PersistentReceiverDaemon:
@@ -119,10 +191,16 @@ class PersistentReceiverDaemon:
         ctrl: AdsbBladeRfController,
         sinks: FrameSinkMux,
         ctrl_listen: str = "127.0.0.1:30099",
+        on_rx_enabled: Callable[[], None] | None = None,
+        iq_writer: SigMfIqWriter | None = None,
+        rx_chunk_words: int = FX3_SS_BLOCK_WORDS,
     ) -> None:
         self.ctrl = ctrl
         self.sinks = sinks
         self.ctrl_host, self.ctrl_port = parse_host_port(ctrl_listen, default_host="127.0.0.1")
+        self._on_rx_enabled = on_rx_enabled
+        self._iq_writer = iq_writer
+        self._rx_chunk_words = rx_chunk_words
         self._usb_lock = threading.Lock()
         self._stop = threading.Event()
         self._ctrl_sock: socket.socket | None = None
@@ -143,6 +221,8 @@ class PersistentReceiverDaemon:
                 st["host_frames"] = self.sinks.frame_count
                 st["parser_crc_errors"] = self._parser.crc_errors
                 st["parser_heartbeats"] = self._parser.heartbeats_ok
+                st["parser_iq_blocks"] = self._parser.iq_blocks_ok
+                st["parser_iq_samples"] = self._parser.iq_samples_ok
                 return {"ok": True, "status": st}
             if cmd == "rf":
                 prof = self.ctrl.configure_rf_profile(
@@ -151,6 +231,71 @@ class PersistentReceiverDaemon:
                     rf_lshift=int(req.get("rf_lshift", 4)),
                 )
                 return {"ok": True, "mode": "rf", "lo_profile": prof.name}
+            if cmd == "snapshot":
+                out_prefix = Path(req["out"])
+                plot_path = Path(req["plot"]) if req.get("plot") else None
+                run_ref = bool(req.get("run_ref", False))
+                timeout_s = float(req.get("timeout", 3.0))
+                prev_st = self.ctrl.dump_status()
+                prev_tap = IqTapMode[str(prev_st.get("iq_tap_mode", "OFF"))]
+                snap_writer = SigMfIqWriter(
+                    out_prefix,
+                    extra_metadata={"adsb:source": "ctl_snapshot", "adsb:tap_mode": "SNAPSHOT"},
+                )
+                snap_frames: list[DecodedFrame] = []
+                try:
+                    self.ctrl.set_iq_tap_mode(IqTapMode.SNAPSHOT)
+                    time.sleep(0.015)  # Allow 8,192-sample ring (1.024 ms) to fill cleanly
+                    self.ctrl.trigger_iq_snapshot()
+                    self.ctrl.flush_dma_now()
+                    deadline = time.monotonic() + timeout_s
+                    while time.monotonic() < deadline and snap_writer.total_samples < 8192:
+                        try:
+                            raw = self.ctrl.backend.sync_rx(self._rx_chunk_words, timeout_ms=250)
+                        except BladeRfError:
+                            if snap_writer.total_samples > 0:
+                                self.ctrl.flush_dma_now()
+                            continue
+                        for rec in self._parser.feed(raw):
+                            if isinstance(rec, FpgaPacketRecord):
+                                snap_frames.append(rec.frame)
+                                self.sinks.emit(rec.frame)
+                            elif isinstance(rec, FpgaIqBlockRecord):
+                                snap_writer.write_block(rec)
+                                if rec.num_samples < 507:
+                                    deadline = 0.0
+                finally:
+                    self.ctrl.set_iq_tap_mode(prev_tap)
+                    sigmf_info = snap_writer.close()
+
+                iq = load_ci16_iq(Path(sigmf_info["data_path"]))
+                rf_stats = analyze_iq_samples(iq, fs_hz=8_000_000.0)
+                plot_saved: str | None = None
+                if plot_path is not None and len(iq) > 0:
+                    save_rf_diagnostic_plot(
+                        iq,
+                        8_000_000.0,
+                        plot_path,
+                        rf_stats,
+                        fpga_frames=snap_frames,
+                        first_sample_cnt=int(sigmf_info["first_sample_cnt"] or 0),
+                    )
+                    plot_saved = str(plot_path)
+                ref_cmp = None
+                if run_ref and len(iq) >= 1200:
+                    ref_cmp = run_reference_comparison(
+                        Path(sigmf_info["meta_path"]),
+                        snap_frames,
+                        first_sample_cnt=int(sigmf_info["first_sample_cnt"] or 0),
+                    )
+                return {
+                    "ok": True,
+                    "mode": "snapshot",
+                    "sigmf": sigmf_info,
+                    "rf_stats": rf_stats,
+                    "plot": plot_saved,
+                    "reference": ref_cmp,
+                }
             if cmd == "raw":
                 self.ctrl.set_mode(RxMode.RAW_IQ_PASSTHROUGH, force_reset=True)
                 return {"ok": True, "mode": "raw"}
@@ -225,8 +370,15 @@ class PersistentReceiverDaemon:
         ctrl_thread.start()
 
         backend = self.ctrl.backend
-        backend.sync_config(BLADERF_RX_X1, BLADERF_FORMAT_SC16_Q11, 16, FX3_SS_BLOCK_WORDS, 4, 500)
+        num_bufs = 32 if self._rx_chunk_words > FX3_SS_BLOCK_WORDS else 16
+        num_xfers = 16 if self._rx_chunk_words > FX3_SS_BLOCK_WORDS else 4
+        backend.sync_config(
+            BLADERF_RX_X1, BLADERF_FORMAT_SC16_Q11, num_bufs, self._rx_chunk_words, num_xfers, 500
+        )
         backend.enable_module(BLADERF_CHANNEL_RX0, True)
+        if self._on_rx_enabled is not None:
+            with self._usb_lock:
+                self._on_rx_enabled()
 
         try:
             while not self._stop.is_set():
@@ -234,10 +386,17 @@ class PersistentReceiverDaemon:
                 if not self._usb_lock.acquire(timeout=0.1):
                     continue
                 try:
-                    raw = backend.sync_rx(FX3_SS_BLOCK_WORDS, timeout_ms=250)
+                    raw = backend.sync_rx(self._rx_chunk_words, timeout_ms=250)
                     for rec in self._parser.feed(raw):
                         if isinstance(rec, FpgaPacketRecord):
                             self.sinks.emit(rec.frame)
+                        elif (
+                            isinstance(rec, FpgaIqBlockRecord)
+                            and self._iq_writer is not None
+                            and not self._iq_writer.write_block(rec)
+                        ):
+                            self.ctrl.set_iq_tap_mode(IqTapMode.OFF)
+                            self._iq_writer = None
                 except BladeRfError:
                     pass
                 finally:
@@ -245,6 +404,8 @@ class PersistentReceiverDaemon:
         finally:
             self._stop.set()
             backend.enable_module(BLADERF_CHANNEL_RX0, False)
+            if self._iq_writer is not None:
+                self._iq_writer.close()
             ctrl_thread.join(timeout=1.0)
 
 
@@ -481,6 +642,187 @@ def run_hardware_selftest(
     }
 
 
+def run_rf_verify(
+    ctrl: AdsbBladeRfController,
+    *,
+    lo_profile: str = "+4m",
+    gain_db: int = 60,
+    rf_lshift: int = 4,
+    tap_mode: IqTapMode = IqTapMode.CONTINUOUS,
+    seconds: float = 2.0,
+    record_sigmf: Path | None = None,
+    max_sigmf_mb: float = 128.0,
+    plot_path: Path | None = None,
+    sinks: FrameSinkMux | None = None,
+    run_ref: bool = True,
+    include_float_ref: bool = True,
+    include_more1090: bool = True,
+) -> dict[str, Any]:
+    """Capture simultaneous live RF post-DDC IQ + on-target FPGA decodes and compare with references."""
+    backend = ctrl.backend
+    ctrl.verify_fpga_ids()
+
+    rx_chunk_words = DEFAULT_CHUNK_SAMPLES if tap_mode == IqTapMode.CONTINUOUS else FX3_SS_BLOCK_WORDS
+    num_bufs = 32 if tap_mode == IqTapMode.CONTINUOUS else 16
+    num_xfers = 16 if tap_mode == IqTapMode.CONTINUOUS else 4
+
+    with tempfile.TemporaryDirectory(prefix="adsb_rf_verify_") as tmp_dir:
+        sigmf_prefix = record_sigmf if record_sigmf is not None else (Path(tmp_dir) / "rf_capture")
+        prof = LO_PROFILES[lo_profile]
+        max_bytes = int(round(max_sigmf_mb * 1024.0 * 1024.0)) if max_sigmf_mb > 0 else None
+        iq_writer = SigMfIqWriter(
+            sigmf_prefix,
+            sample_rate_hz=8_000_000.0,
+            center_freq_hz=1_090_000_000.0,
+            max_bytes=max_bytes,
+            extra_metadata={
+                "adsb:source": "live_rf_tap",
+                "adsb:lo_profile": lo_profile,
+                "adsb:lo_freq_hz": prof.lo_freq_hz,
+                "adsb:gain_db": gain_db,
+                "adsb:rf_lshift": rf_lshift,
+                "adsb:tap_mode": tap_mode.name,
+            },
+        )
+        parser = FpgaStreamParser(fs_hz=8_000_000.0)
+        fpga_frames: list[DecodedFrame] = []
+
+        # Enable RX0 BEFORE configuring RF profile/tap mode so FX3 alt-setting sys_rst
+        # does not reset adsb_csr_mailbox registers.
+        ctrl.configure_rf_profile(profile_name=lo_profile, gain_db=gain_db, rf_lshift=rf_lshift)
+        backend.sync_config(
+            BLADERF_RX_X1, BLADERF_FORMAT_SC16_Q11, num_bufs, rx_chunk_words, num_xfers, 500
+        )
+        backend.enable_module(BLADERF_CHANNEL_RX0, True)
+        try:
+            ctrl.configure_rf_profile(profile_name=lo_profile, gain_db=gain_db, rf_lshift=rf_lshift)
+            pre_iq_blk = ctrl.csr_read(BANK_SHELL, SHELL_REG_CNT_IQ_BLK_SENT)
+            pre_iq_drop = ctrl.csr_read(BANK_SHELL, SHELL_REG_CNT_IQ_DROP)
+            ctrl.set_iq_tap_mode(tap_mode)
+
+            t0 = time.monotonic()
+            if tap_mode == IqTapMode.SNAPSHOT:
+                time.sleep(0.015)  # Fill 8,192-sample ring (1.024 ms)
+                ctrl.trigger_iq_snapshot()
+                deadline = t0 + max(seconds, 1.5)
+            else:
+                deadline = t0 + max(seconds, 0.1)
+
+            while time.monotonic() < deadline:
+                try:
+                    raw = backend.sync_rx(rx_chunk_words, timeout_ms=250)
+                except BladeRfError:
+                    if tap_mode == IqTapMode.SNAPSHOT and iq_writer.total_samples > 0:
+                        ctrl.flush_dma_now()
+                    continue
+                for rec in parser.feed(raw):
+                    if isinstance(rec, FpgaPacketRecord):
+                        fpga_frames.append(rec.frame)
+                        if sinks is not None:
+                            sinks.emit(rec.frame)
+                    elif isinstance(rec, FpgaIqBlockRecord):
+                        keep_going = iq_writer.write_block(rec)
+                        if not keep_going:
+                            deadline = 0.0
+                            break
+                        if tap_mode == IqTapMode.SNAPSHOT and (
+                            iq_writer.total_samples >= 8192 or rec.num_samples < 507
+                        ):
+                            deadline = 0.0
+                            break
+
+            # Stop tap and drain trailing decoded frames/IQ words already in FX3 FIFO
+            ctrl.set_iq_tap_mode(IqTapMode.OFF)
+            ctrl.flush_dma_now()
+            drain_end = time.monotonic() + 0.35
+            while time.monotonic() < drain_end:
+                try:
+                    raw = backend.sync_rx(rx_chunk_words, timeout_ms=120)
+                except BladeRfError:
+                    break
+                for rec in parser.feed(raw):
+                    if isinstance(rec, FpgaPacketRecord):
+                        fpga_frames.append(rec.frame)
+                        if sinks is not None:
+                            sinks.emit(rec.frame)
+                    elif isinstance(rec, FpgaIqBlockRecord):
+                        iq_writer.write_block(rec)
+
+            post_iq_blk = ctrl.csr_read(BANK_SHELL, SHELL_REG_CNT_IQ_BLK_SENT)
+            post_iq_drop = ctrl.csr_read(BANK_SHELL, SHELL_REG_CNT_IQ_DROP)
+            st = ctrl.dump_status()
+            elapsed = time.monotonic() - t0
+        finally:
+            backend.enable_module(BLADERF_CHANNEL_RX0, False)
+            sigmf_info = iq_writer.close()
+
+        iq = load_ci16_iq(Path(sigmf_info["data_path"]))
+        rf_stats = analyze_iq_samples(iq, fs_hz=8_000_000.0)
+        first_scnt = int(sigmf_info["first_sample_cnt"] or 0)
+
+        plot_saved: str | None = None
+        if plot_path is not None and len(iq) > 0:
+            save_rf_diagnostic_plot(
+                iq,
+                8_000_000.0,
+                plot_path,
+                rf_stats,
+                fpga_frames=fpga_frames,
+                first_sample_cnt=first_scnt,
+            )
+            plot_saved = str(plot_path)
+
+        ref_cmp: dict[str, Any] | None = None
+        if run_ref:
+            ref_cmp = run_reference_comparison(
+                Path(sigmf_info["meta_path"]),
+                fpga_frames,
+                first_sample_cnt=first_scnt,
+                fs_hz=8_000_000.0,
+                lo_offset_hz=prof.core_lo_offset_hz,
+                enable_dc_blocker=prof.core_enable_dc_blocker,
+                enable_dc_notch=prof.core_enable_dc_notch,
+                include_float_ref=include_float_ref,
+                include_more1090=include_more1090,
+            )
+
+        return {
+            "device": backend.device_info(),
+            "config": {
+                "lo_profile": lo_profile,
+                "lo_freq_hz": prof.lo_freq_hz,
+                "gain_db": gain_db,
+                "rf_lshift": rf_lshift,
+                "tap_mode": tap_mode.name,
+                "elapsed_s": round(elapsed, 3),
+            },
+            "stream": {
+                "fpga_frames_decoded": len(fpga_frames),
+                "heartbeats": parser.heartbeats_ok,
+                "crc_errors": parser.crc_errors,
+                "iq_blocks_received": parser.iq_blocks_ok,
+                "iq_samples_received": parser.iq_samples_ok,
+                "fpga_iq_blk_delta": (post_iq_blk - pre_iq_blk) & 0xFFFFFFFF,
+                "fpga_iq_drop_delta": (post_iq_drop - pre_iq_drop) & 0xFFFFFFFF,
+                "core_noise_floor_u36": st["core_noise_floor_u36"],
+                "core_trig_rx": st["core_trig_rx"],
+                "sticky_rf_ovf": st["sticky_rf_ovf"],
+                "sticky_pkt_drop": st["sticky_pkt_drop"],
+            },
+            "sigmf": sigmf_info if record_sigmf is not None else {
+                "recorded": False,
+                "first_sample_cnt": sigmf_info["first_sample_cnt"],
+                "total_samples": sigmf_info["total_samples"],
+                "duration_s": sigmf_info["duration_s"],
+                "gap_count": sigmf_info["gap_count"],
+                "total_dropped_samples": sigmf_info["total_dropped_samples"],
+            },
+            "plot": plot_saved,
+            "rf_stats": rf_stats,
+            "reference": ref_cmp,
+        }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="adsb-bladerf",
@@ -512,14 +854,69 @@ def build_parser() -> argparse.ArgumentParser:
 
     # rf
     p_rf = sub.add_parser("rf", help="Run live 1090 MHz RF ADS-B reception")
-    p_rf.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+500k")
-    p_rf.add_argument("--gain", type=int, default=40, help="LMS6002D manual RX gain (dB)")
+    p_rf.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+4m")
+    p_rf.add_argument("--gain", type=int, default=60, help="LMS6002D manual RX gain (dB)")
     p_rf.add_argument("--rf-lshift", type=int, default=4, help="12->16 bit left shift (0..4)")
+    p_rf.add_argument(
+        "--tap-mode",
+        choices=sorted(IQ_TAP_MODE_NAMES),
+        default=None,
+        help="Post-DDC IQ tap mode (defaults to 'continuous' when --record-sigmf is set, else 'off')",
+    )
+    p_rf.add_argument(
+        "--record-sigmf",
+        type=Path,
+        default=None,
+        help="Simultaneously record post-DDC 8 Msps ci16_le IQ to <prefix>.sigmf-{meta,data}",
+    )
+    p_rf.add_argument(
+        "--max-sigmf-mb",
+        type=float,
+        default=128.0,
+        help="Maximum SigMF data size in MiB before cleanly stopping IQ tap (default 128 MiB ≈ 4 s; 0 = unlimited)",
+    )
     p_rf.add_argument("--jsonl", type=Path, default=None)
+    p_rf.add_argument("--csv", type=Path, default=None, help="Append decoded frame stats to CSV")
     p_rf.add_argument("--beast-listen", default=None, help="Beast TCP server [host]:port")
     p_rf.add_argument("--beast-connect", default=None, help="Beast TCP push host:port")
     p_rf.add_argument("--avr-listen", default=None, help="AVR ASCII TCP server [host]:port")
     p_rf.add_argument("--quiet", action="store_true")
+
+    # rf-verify
+    p_rv = sub.add_parser(
+        "rf-verify",
+        help="Simultaneous live RF post-DDC IQ capture + on-target decode vs reference comparison",
+    )
+    p_rv.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+4m")
+    p_rv.add_argument("--gain", type=int, default=60, help="LMS6002D manual RX gain (dB)")
+    p_rv.add_argument("--rf-lshift", type=int, default=4, help="12->16 bit left shift (0..4)")
+    p_rv.add_argument(
+        "--tap-mode",
+        choices=("continuous", "snapshot", "on-frame"),
+        default="continuous",
+        help="IQ tap mode: continuous (8 Msps USB 3.0), snapshot (1.024 ms), or on-frame (256 us/frame)",
+    )
+    p_rv.add_argument("--seconds", type=float, default=2.0, help="Capture duration in seconds")
+    p_rv.add_argument(
+        "--record-sigmf",
+        type=Path,
+        default=None,
+        help="Save post-DDC 8 Msps ci16_le IQ capture to <prefix>.sigmf-{meta,data}",
+    )
+    p_rv.add_argument(
+        "--max-sigmf-mb",
+        type=float,
+        default=128.0,
+        help="Maximum SigMF data size in MiB (default 128 MiB ≈ 4 s; 0 = unlimited)",
+    )
+    p_rv.add_argument("--plot", type=Path, default=None, help="Save 4-panel RF diagnostic PNG")
+    p_rv.add_argument("--jsonl", type=Path, default=None)
+    p_rv.add_argument("--csv", type=Path, default=None)
+    p_rv.add_argument("--beast-listen", default=None)
+    p_rv.add_argument("--no-ref", action="store_true", help="Skip software reference decoding")
+    p_rv.add_argument("--no-float-ref", action="store_true", help="Skip float64 reference decoder")
+    p_rv.add_argument("--no-more1090", action="store_true", help="Skip external more1090 CLI check")
+    p_rv.add_argument("--quiet", action="store_true")
 
     # sigmf
     p_sig = sub.add_parser("sigmf", help="Stream a local 8 Msps SigMF file into bladeRF FPGA")
@@ -534,6 +931,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sig.add_argument("--max-seconds", type=float, default=None)
     p_sig.add_argument("--jsonl", type=Path, default=None)
+    p_sig.add_argument("--csv", type=Path, default=None, help="Append decoded frame stats to CSV")
     p_sig.add_argument("--beast-listen", default=None)
     p_sig.add_argument("--beast-connect", default=None)
     p_sig.add_argument("--avr-listen", default=None)
@@ -554,14 +952,46 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Wait until a Beast TCP client (e.g. readsb/tar1090) connects before starting replay",
     )
+    p_sig.add_argument(
+        "--tap-mode",
+        choices=sorted(IQ_TAP_MODE_NAMES),
+        default=None,
+        help="Optional IQ tap loopback during SigMF HIL (defaults to continuous if --record-sigmf set)",
+    )
+    p_sig.add_argument(
+        "--record-sigmf",
+        type=Path,
+        default=None,
+        help="Record tapped IQ returned by FPGA during Mode 2 HIL to <prefix>.sigmf-{meta,data}",
+    )
     p_sig.add_argument("--quiet", action="store_true")
 
     # run (persistent daemon)
     p_run = sub.add_parser("run", help="Persistent receiver owning USB handle + live control socket")
     p_run.add_argument("--mode", choices=("rf", "raw"), default="rf")
-    p_run.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+500k")
-    p_run.add_argument("--gain", type=int, default=40)
+    p_run.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+4m")
+    p_run.add_argument("--gain", type=int, default=60)
+    p_run.add_argument("--rf-lshift", type=int, default=4, help="12->16 bit left shift (0..4)")
+    p_run.add_argument(
+        "--tap-mode",
+        choices=sorted(IQ_TAP_MODE_NAMES),
+        default=None,
+        help="Post-DDC IQ tap mode (defaults to 'continuous' when --record-sigmf is set, else 'off')",
+    )
+    p_run.add_argument(
+        "--record-sigmf",
+        type=Path,
+        default=None,
+        help="Simultaneously record post-DDC 8 Msps ci16_le IQ to <prefix>.sigmf-{meta,data}",
+    )
+    p_run.add_argument(
+        "--max-sigmf-mb",
+        type=float,
+        default=128.0,
+        help="Maximum SigMF data size in MiB before cleanly stopping IQ tap (default 128 MiB ≈ 4 s; 0 = unlimited)",
+    )
     p_run.add_argument("--jsonl", type=Path, default=None)
+    p_run.add_argument("--csv", type=Path, default=None, help="Append decoded frame stats to CSV")
     p_run.add_argument("--beast-listen", default=":30005")
     p_run.add_argument("--beast-connect", default=None)
     p_run.add_argument("--avr-listen", default=None)
@@ -574,9 +1004,18 @@ def build_parser() -> argparse.ArgumentParser:
     ctl_sub = p_ctl.add_subparsers(dest="ctl_cmd", required=True)
 
     c_rf = ctl_sub.add_parser("rf", help="Switch daemon to live RF mode")
-    c_rf.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+500k")
-    c_rf.add_argument("--gain", type=int, default=40)
+    c_rf.add_argument("--lo-profile", choices=sorted(LO_PROFILES), default="+4m")
+    c_rf.add_argument("--gain", type=int, default=60)
     c_rf.add_argument("--rf-lshift", type=int, default=4)
+
+    c_snap = ctl_sub.add_parser(
+        "snapshot",
+        help="Capture a lossless 1.024 ms post-DDC IQ snapshot live without stopping daemon",
+    )
+    c_snap.add_argument("--out", type=Path, required=True, help="Output SigMF prefix")
+    c_snap.add_argument("--plot", type=Path, default=None, help="Optional 4-panel PNG plot path")
+    c_snap.add_argument("--run-ref", action="store_true", help="Run reference decoder on snapshot")
+    c_snap.add_argument("--timeout", type=float, default=3.0)
 
     c_sig = ctl_sub.add_parser("sigmf", help="Replay SigMF file live through daemon")
     c_sig.add_argument("meta", type=Path)
@@ -622,6 +1061,14 @@ def main(argv: list[str] | None = None) -> int:
                 "lo_profile": args.lo_profile,
                 "gain": args.gain,
                 "rf_lshift": args.rf_lshift,
+            }
+        elif args.ctl_cmd == "snapshot":
+            req = {
+                "cmd": "snapshot",
+                "out": str(args.out),
+                "plot": str(args.plot) if args.plot else None,
+                "run_ref": args.run_ref,
+                "timeout": args.timeout,
             }
         elif args.ctl_cmd == "sigmf":
             req = {
@@ -682,13 +1129,47 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"wrote bank=0x{args.bank:02x} addr=0x{args.addr:02x} <- 0x{args.value:08x}")
             return 0
 
+        if args.command == "rf-verify":
+            sinks = FrameSinkMux(
+                jsonl_path=args.jsonl,
+                csv_path=args.csv,
+                beast_listen=args.beast_listen,
+                quiet=args.quiet,
+            )
+            try:
+                report = run_rf_verify(
+                    ctrl,
+                    lo_profile=args.lo_profile,
+                    gain_db=args.gain,
+                    rf_lshift=args.rf_lshift,
+                    tap_mode=IQ_TAP_MODE_NAMES[args.tap_mode],
+                    seconds=args.seconds,
+                    record_sigmf=args.record_sigmf,
+                    max_sigmf_mb=args.max_sigmf_mb,
+                    plot_path=args.plot,
+                    sinks=sinks,
+                    run_ref=not args.no_ref,
+                    include_float_ref=not args.no_float_ref,
+                    include_more1090=not args.no_more1090,
+                )
+                print(json.dumps(report, indent=2), flush=True)
+                return 0
+            finally:
+                sinks.close()
+
         if args.command == "sigmf":
             sinks = FrameSinkMux(
                 jsonl_path=args.jsonl,
+                csv_path=args.csv,
                 beast_listen=args.beast_listen,
                 beast_connect=args.beast_connect,
                 avr_listen=args.avr_listen,
                 quiet=args.quiet,
+            )
+            tap_mode_sig = (
+                IQ_TAP_MODE_NAMES[args.tap_mode]
+                if args.tap_mode is not None
+                else (IqTapMode.CONTINUOUS if args.record_sigmf is not None else IqTapMode.OFF)
             )
             stop = threading.Event()
             signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -721,6 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
                         verify_golden=args.verify_golden,
                         compare_jsonl=args.compare_jsonl,
                         stop_event=stop,
+                        tap_mode=tap_mode_sig,
+                        record_sigmf=args.record_sigmf,
                     )
                     summary: dict[str, Any] = {
                         "device": backend.device_info(),
@@ -731,6 +1214,10 @@ def main(argv: list[str] | None = None) -> int:
                         "elapsed_s": round(res.elapsed_s, 3),
                         "golden": res.golden_comparison,
                     }
+                    if tap_mode_sig != IqTapMode.OFF:
+                        summary["iq_blocks_received"] = res.iq_blocks_received
+                        summary["iq_samples_received"] = res.iq_samples_received
+                        summary["sigmf_capture"] = res.sigmf_capture
                     if args.loop:
                         summary["loop_iteration"] = iteration
                     print(json.dumps(summary, indent=2), flush=True)
@@ -743,24 +1230,65 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("rf", "run"):
             sinks = FrameSinkMux(
                 jsonl_path=args.jsonl,
+                csv_path=args.csv,
                 beast_listen=args.beast_listen,
                 beast_connect=args.beast_connect,
                 avr_listen=args.avr_listen,
                 quiet=args.quiet,
             )
+            tap_mode_rf = (
+                IQ_TAP_MODE_NAMES[args.tap_mode]
+                if args.tap_mode is not None
+                else (IqTapMode.CONTINUOUS if args.record_sigmf is not None else IqTapMode.OFF)
+            )
+            rx_chunk_words = (
+                DEFAULT_CHUNK_SAMPLES if tap_mode_rf == IqTapMode.CONTINUOUS else FX3_SS_BLOCK_WORDS
+            )
+            max_sigmf_bytes = (
+                int(round(args.max_sigmf_mb * 1024.0 * 1024.0)) if args.max_sigmf_mb > 0 else None
+            )
+            iq_writer = (
+                SigMfIqWriter(
+                    args.record_sigmf,
+                    sample_rate_hz=8_000_000.0,
+                    center_freq_hz=1_090_000_000.0,
+                    max_bytes=max_sigmf_bytes,
+                    extra_metadata={
+                        "adsb:source": f"live_{args.command}",
+                        "adsb:lo_profile": args.lo_profile,
+                        "adsb:gain_db": args.gain,
+                        "adsb:tap_mode": tap_mode_rf.name,
+                    },
+                )
+                if args.record_sigmf is not None
+                else None
+            )
             try:
                 ctrl.verify_fpga_ids()
-                if args.command == "rf" or args.mode == "rf":
-                    ctrl.configure_rf_profile(
-                        profile_name=args.lo_profile,
-                        gain_db=args.gain,
-                        rf_lshift=getattr(args, "rf_lshift", 4),
-                    )
-                else:
-                    ctrl.set_mode(RxMode.RAW_IQ_PASSTHROUGH, force_reset=True)
+
+                def _apply_initial_mode() -> None:
+                    if args.command == "rf" or args.mode == "rf":
+                        ctrl.configure_rf_profile(
+                            profile_name=args.lo_profile,
+                            gain_db=args.gain,
+                            rf_lshift=getattr(args, "rf_lshift", 4),
+                        )
+                        if tap_mode_rf != IqTapMode.OFF:
+                            ctrl.set_iq_tap_mode(tap_mode_rf)
+                    else:
+                        ctrl.set_mode(RxMode.RAW_IQ_PASSTHROUGH, force_reset=True)
+
+                _apply_initial_mode()
 
                 if args.command == "run":
-                    daemon = PersistentReceiverDaemon(ctrl, sinks, ctrl_listen=args.ctrl_listen)
+                    daemon = PersistentReceiverDaemon(
+                        ctrl,
+                        sinks,
+                        ctrl_listen=args.ctrl_listen,
+                        on_rx_enabled=_apply_initial_mode,
+                        iq_writer=iq_writer,
+                        rx_chunk_words=rx_chunk_words,
+                    )
                     signal.signal(signal.SIGINT, lambda *_: daemon._stop.set())
                     signal.signal(signal.SIGTERM, lambda *_: daemon._stop.set())
                     daemon.run_forever()
@@ -768,27 +1296,41 @@ def main(argv: list[str] | None = None) -> int:
                     stop = threading.Event()
                     signal.signal(signal.SIGINT, lambda *_: stop.set())
                     signal.signal(signal.SIGTERM, lambda *_: stop.set())
+                    num_bufs = 32 if rx_chunk_words > FX3_SS_BLOCK_WORDS else 16
+                    num_xfers = 16 if rx_chunk_words > FX3_SS_BLOCK_WORDS else 4
                     backend.sync_config(
-                        BLADERF_RX_X1, BLADERF_FORMAT_SC16_Q11, 16, FX3_SS_BLOCK_WORDS, 4, 500
+                        BLADERF_RX_X1,
+                        BLADERF_FORMAT_SC16_Q11,
+                        num_bufs,
+                        rx_chunk_words,
+                        num_xfers,
+                        500,
                     )
                     backend.enable_module(BLADERF_CHANNEL_RX0, True)
-                    ctrl.configure_rf_profile(
-                        profile_name=args.lo_profile,
-                        gain_db=args.gain,
-                        rf_lshift=getattr(args, "rf_lshift", 4),
-                    )
+                    _apply_initial_mode()
                     st_parser = FpgaStreamParser()
                     try:
                         while not stop.is_set():
                             try:
-                                raw = backend.sync_rx(FX3_SS_BLOCK_WORDS, timeout_ms=250)
+                                raw = backend.sync_rx(rx_chunk_words, timeout_ms=250)
                                 for rec in st_parser.feed(raw):
                                     if isinstance(rec, FpgaPacketRecord):
                                         sinks.emit(rec.frame)
+                                    elif (
+                                        isinstance(rec, FpgaIqBlockRecord)
+                                        and iq_writer is not None
+                                        and not iq_writer.write_block(rec)
+                                    ):
+                                        ctrl.set_iq_tap_mode(IqTapMode.OFF)
+                                        iq_writer = None
                             except BladeRfError:
                                 continue
                     finally:
+                        if tap_mode_rf != IqTapMode.OFF:
+                            ctrl.set_iq_tap_mode(IqTapMode.OFF)
                         backend.enable_module(BLADERF_CHANNEL_RX0, False)
+                        if iq_writer is not None:
+                            iq_writer.close()
                 return 0
             finally:
                 sinks.close()

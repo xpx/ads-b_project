@@ -26,8 +26,10 @@ from .device import (
     SHELL_REG_CNT_SIGMF_SAMPLES,
     AdsbBladeRfController,
     BladeRfError,
+    IqTapMode,
 )
-from .protocol import FpgaPacketRecord, FpgaStreamParser
+from .protocol import FpgaIqBlockRecord, FpgaPacketRecord, FpgaStreamParser
+from .rf_debug import SigMfIqWriter
 
 DEFAULT_FLUSH_TRAILER_SAMPLES = 20_000
 DEFAULT_CHUNK_SAMPLES = 16_384
@@ -131,6 +133,9 @@ class ReplayResult:
     crc_errors: int
     elapsed_s: float
     golden_comparison: dict[str, object] | None = None
+    iq_blocks_received: int = 0
+    iq_samples_received: int = 0
+    sigmf_capture: dict[str, object] | None = None
 
 
 def _finite_or_none(val: float, digits: int = 3) -> float | None:
@@ -154,6 +159,8 @@ def stream_sigmf_file(
     compare_jsonl: Path | None = None,
     rx_already_enabled: bool = False,
     stop_event: threading.Event | None = None,
+    tap_mode: IqTapMode = IqTapMode.OFF,
+    record_sigmf: Path | None = None,
 ) -> ReplayResult:
     """Stream a SigMF recording over USB 3.0 TX into AdsbRxCore and collect decoded frames."""
     info = load_sigmf_metadata(meta_path)
@@ -161,9 +168,14 @@ def stream_sigmf_file(
         int(round(max_seconds * info.sample_rate_hz)) if max_seconds is not None else None
     )
 
+    rx_chunk_words = DEFAULT_CHUNK_SAMPLES if tap_mode == IqTapMode.CONTINUOUS else FX3_SS_BLOCK_WORDS
     backend = ctrl.backend
     if not rx_already_enabled:
-        backend.sync_config(BLADERF_RX_X1, BLADERF_FORMAT_SC16_Q11, 16, FX3_SS_BLOCK_WORDS, 4, 500)
+        num_bufs = 32 if tap_mode == IqTapMode.CONTINUOUS else 16
+        num_xfers = 16 if tap_mode == IqTapMode.CONTINUOUS else 4
+        backend.sync_config(
+            BLADERF_RX_X1, BLADERF_FORMAT_SC16_Q11, num_bufs, rx_chunk_words, num_xfers, 500
+        )
         backend.enable_module(BLADERF_CHANNEL_RX0, True)
 
     backend.sync_config(BLADERF_TX_X1, BLADERF_FORMAT_SC16_Q11, 32, DEFAULT_CHUNK_SAMPLES, 16, 5000)
@@ -177,10 +189,22 @@ def stream_sigmf_file(
         lo_offset_hz=lo_offset_hz,
         enable_dc_notch=enable_dc_notch,
     )
+    if tap_mode != IqTapMode.OFF:
+        ctrl.set_iq_tap_mode(tap_mode)
     sigmf_cnt_before = ctrl.csr_read(BANK_SHELL, SHELL_REG_CNT_SIGMF_SAMPLES)
 
     parser = FpgaStreamParser(fs_hz=info.sample_rate_hz)
     frames: list[DecodedFrame] = []
+    iq_writer = (
+        SigMfIqWriter(
+            record_sigmf,
+            sample_rate_hz=info.sample_rate_hz,
+            center_freq_hz=info.center_freq_hz or 1_090_000_000.0,
+            extra_metadata={"adsb:source": "sigmf_hil_tap", "adsb:tap_mode": tap_mode.name},
+        )
+        if record_sigmf is not None
+        else None
+    )
     tx_done = threading.Event()
     tx_error: list[BaseException] = []
     samples_sent = 0
@@ -189,7 +213,7 @@ def stream_sigmf_file(
         quiet_polls = 0
         while True:
             try:
-                raw = backend.sync_rx(FX3_SS_BLOCK_WORDS, timeout_ms=400)
+                raw = backend.sync_rx(rx_chunk_words, timeout_ms=400)
                 recs = parser.feed(raw)
                 got_data = False
                 for rec in recs:
@@ -198,6 +222,10 @@ def stream_sigmf_file(
                         frames.append(rec.frame)
                         if on_frame is not None:
                             on_frame(rec.frame)
+                    elif isinstance(rec, FpgaIqBlockRecord):
+                        got_data = True
+                        if iq_writer is not None:
+                            iq_writer.write_block(rec)
                 if tx_done.is_set():
                     if got_data:
                         quiet_polls = 0
@@ -255,9 +283,12 @@ def stream_sigmf_file(
     finally:
         tx_done.set()
         rx_thread.join(timeout=5.0)
+        if tap_mode != IqTapMode.OFF:
+            ctrl.set_iq_tap_mode(IqTapMode.OFF)
         backend.enable_module(BLADERF_CHANNEL_TX0, False)
         if not rx_already_enabled:
             backend.enable_module(BLADERF_CHANNEL_RX0, False)
+        sigmf_summary = iq_writer.close() if iq_writer is not None else None
 
     if tx_error:
         raise tx_error[0]
@@ -295,6 +326,9 @@ def stream_sigmf_file(
         crc_errors=parser.crc_errors,
         elapsed_s=elapsed,
         golden_comparison=golden_cmp,
+        iq_blocks_received=parser.iq_blocks_ok,
+        iq_samples_received=parser.iq_samples_ok,
+        sigmf_capture=sigmf_summary,
     )
 
 

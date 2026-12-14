@@ -153,6 +153,8 @@ module adsb_bladerf_x115_shell (
     wire [15:0] cfg_sigmf_pace_div;
     wire [23:0] cfg_flush_timeout_cycles;
     wire [31:0] cfg_hb_period_cycles;
+    wire [1:0]  cfg_iq_tap_mode;
+    wire        cfg_iq_snap_trig_pulse;
     wire        sticky_rf_ovf;
     wire        sticky_pkt_drop;
 
@@ -175,6 +177,8 @@ module adsb_bladerf_x115_shell (
     reg  [31:0] cnt_pkt_sent;
     reg  [31:0] cnt_pkt_drop;
     reg  [31:0] cnt_hb_sent;
+    reg  [31:0] cnt_iq_blk_sent;
+    reg  [31:0] cnt_iq_drop;
 
     // FIFO level wires
     wire [9:0]  rf_fifo_wr_level;
@@ -189,6 +193,8 @@ module adsb_bladerf_x115_shell (
     wire        ev_pkt_sent_pulse;
     wire        ev_pkt_drop_pulse;
     wire        ev_hb_sent_pulse;
+    wire        ev_iq_blk_sent_pulse;
+    wire        ev_iq_drop_pulse;
 
     /* verilator lint_off UNUSEDSIGNAL */
     wire _unused_levels = &{1'b0, rf_fifo_wr_level, tx_fifo_wr_level, rx_fifo_rd_level,
@@ -234,6 +240,8 @@ module adsb_bladerf_x115_shell (
         .cfg_sigmf_pace_div       (cfg_sigmf_pace_div),
         .cfg_flush_timeout_cycles (cfg_flush_timeout_cycles),
         .cfg_hb_period_cycles     (cfg_hb_period_cycles),
+        .cfg_iq_tap_mode          (cfg_iq_tap_mode),
+        .cfg_iq_snap_trig_pulse   (cfg_iq_snap_trig_pulse),
         .st_pll_locked            (adsb_pll_locked),
         .st_mode_switching        (mode_switching),
         .st_active_mode           (active_mode),
@@ -250,6 +258,8 @@ module adsb_bladerf_x115_shell (
         .cnt_pkt_sent             (cnt_pkt_sent),
         .cnt_pkt_drop             (cnt_pkt_drop),
         .cnt_hb_sent              (cnt_hb_sent),
+        .cnt_iq_blk_sent          (cnt_iq_blk_sent),
+        .cnt_iq_drop              (cnt_iq_drop),
         .sticky_rf_ovf            (sticky_rf_ovf),
         .sticky_pkt_drop          (sticky_pkt_drop)
     );
@@ -596,8 +606,59 @@ module adsb_bladerf_x115_shell (
     );
 
     // =========================================================================
-    // 8. Decoded Frame Packetizer & Registered Egress CDC (aclk -> fx3_pclk)
+    // 8. Post-DDC IQ Tap (32 M9Ks), Decoded Frame Packetizer & Egress CDC
     // =========================================================================
+    // Register tap write port so AdsbRxCore.s_axis_iq_tready stays isolated from u_iq_tap
+    reg        iq_tap_we_r;
+    reg [31:0] iq_tap_wdata_r;
+    reg [47:0] iq_tap_scnt_r;
+    wire       iq_tap_clear = fifo_clr_req || mode_switching || !fx3_rx_en_s2 ||
+                              (active_mode == MODE_RAW_IQ);
+
+    always @(posedge aclk or negedge aclk_rst_n) begin
+        if (!aclk_rst_n) begin
+            iq_tap_we_r    <= 1'b0;
+            iq_tap_wdata_r <= 32'd0;
+            iq_tap_scnt_r  <= 48'd0;
+        end else if (iq_tap_clear) begin
+            iq_tap_we_r    <= 1'b0;
+        end else begin
+            iq_tap_we_r    <= core_iq_tvalid && core_iq_tready;
+            iq_tap_wdata_r <= core_iq_tdata;
+            iq_tap_scnt_r  <= shell_sample_cnt;
+        end
+    end
+
+    wire        iq_blk_req;
+    wire [47:0] iq_blk_first_scnt;
+    wire [15:0] iq_blk_num_words;
+    wire [1:0]  iq_blk_tap_mode;
+    wire        iq_blk_ack;
+    wire [31:0] iq_tap_data_out;
+    wire        iq_tap_data_valid;
+    wire        iq_tap_data_rd;
+
+    adsb_iq_tap u_iq_tap (
+        .aclk             (aclk),
+        .aresetn          (aclk_rst_n),
+        .clear            (iq_tap_clear),
+        .iq_wdata         (iq_tap_wdata_r),
+        .iq_scnt          (iq_tap_scnt_r),
+        .iq_we            (iq_tap_we_r),
+        .cfg_tap_mode     (cfg_iq_tap_mode),
+        .snap_trig_pulse  (cfg_iq_snap_trig_pulse),
+        .frame_trig_pulse (ev_pkt_sent_pulse),
+        .blk_req          (iq_blk_req),
+        .blk_first_scnt   (iq_blk_first_scnt),
+        .blk_num_words    (iq_blk_num_words),
+        .blk_tap_mode     (iq_blk_tap_mode),
+        .blk_ack          (iq_blk_ack),
+        .data_out         (iq_tap_data_out),
+        .data_valid       (iq_tap_data_valid),
+        .data_rd          (iq_tap_data_rd),
+        .ev_iq_drop_pulse (ev_iq_drop_pulse)
+    );
+
     wire [31:0] pkt_tdata;
     wire        pkt_tvalid;
     wire        pkt_tready = (active_mode != MODE_RAW_IQ) && rx_pipe_can_load;
@@ -631,7 +692,16 @@ module adsb_bladerf_x115_shell (
         .pkt_drop_cnt_in      (cnt_pkt_drop),
         .ev_pkt_sent_pulse    (ev_pkt_sent_pulse),
         .ev_pkt_drop_pulse    (ev_pkt_drop_pulse),
-        .ev_hb_sent_pulse     (ev_hb_sent_pulse)
+        .ev_hb_sent_pulse     (ev_hb_sent_pulse),
+        .iq_blk_req           (iq_blk_req),
+        .iq_blk_first_scnt    (iq_blk_first_scnt),
+        .iq_blk_num_words     (iq_blk_num_words),
+        .iq_blk_tap_mode      (iq_blk_tap_mode),
+        .iq_blk_ack           (iq_blk_ack),
+        .iq_data_in           (iq_tap_data_out),
+        .iq_data_valid        (iq_tap_data_valid),
+        .iq_data_rd           (iq_tap_data_rd),
+        .ev_iq_blk_sent_pulse (ev_iq_blk_sent_pulse)
     );
 
     wire pkt_pipe_fire = (active_mode != MODE_RAW_IQ) && pkt_tvalid && rx_pipe_can_load;
@@ -693,6 +763,8 @@ module adsb_bladerf_x115_shell (
             cnt_pkt_sent      <= 32'd0;
             cnt_pkt_drop      <= 32'd0;
             cnt_hb_sent       <= 32'd0;
+            cnt_iq_blk_sent   <= 32'd0;
+            cnt_iq_drop       <= 32'd0;
             led_act_cnt       <= 23'd0;
         end else begin
             if (ms_state == MS_CORE_SR && core_soft_rst_ack) begin
@@ -702,12 +774,14 @@ module adsb_bladerf_x115_shell (
                 shell_sample_cnt <= shell_sample_cnt + 48'd1;
             end
 
-            if (rf_core_fire)      cnt_rf_samples    <= cnt_rf_samples + 32'd1;
-            if (sigmf_pace_fire)   cnt_sigmf_samples <= cnt_sigmf_samples + 32'd1;
-            if (ev_rf_ovf_pulse)   cnt_rf_ovf        <= cnt_rf_ovf + 32'd1;
-            if (ev_pkt_sent_pulse) cnt_pkt_sent      <= cnt_pkt_sent + 32'd1;
-            if (ev_pkt_drop_pulse) cnt_pkt_drop      <= cnt_pkt_drop + 32'd1;
-            if (ev_hb_sent_pulse)  cnt_hb_sent       <= cnt_hb_sent + 32'd1;
+            if (rf_core_fire)         cnt_rf_samples    <= cnt_rf_samples + 32'd1;
+            if (sigmf_pace_fire)      cnt_sigmf_samples <= cnt_sigmf_samples + 32'd1;
+            if (ev_rf_ovf_pulse)      cnt_rf_ovf        <= cnt_rf_ovf + 32'd1;
+            if (ev_pkt_sent_pulse)    cnt_pkt_sent      <= cnt_pkt_sent + 32'd1;
+            if (ev_pkt_drop_pulse)    cnt_pkt_drop      <= cnt_pkt_drop + 32'd1;
+            if (ev_hb_sent_pulse)     cnt_hb_sent       <= cnt_hb_sent + 32'd1;
+            if (ev_iq_blk_sent_pulse) cnt_iq_blk_sent   <= cnt_iq_blk_sent + 32'd1;
+            if (ev_iq_drop_pulse)     cnt_iq_drop       <= cnt_iq_drop + 32'd1;
 
             // Stretch decoded frame activity LED to ~65 ms @ 128 MHz
             if (ev_pkt_sent_pulse) begin

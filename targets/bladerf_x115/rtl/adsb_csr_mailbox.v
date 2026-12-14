@@ -63,6 +63,8 @@ module adsb_csr_mailbox (
     output reg  [15:0] cfg_sigmf_pace_div,
     output reg  [23:0] cfg_flush_timeout_cycles,
     output reg  [31:0] cfg_hb_period_cycles,
+    output reg  [1:0]  cfg_iq_tap_mode,
+    output reg         cfg_iq_snap_trig_pulse,
 
     // Shell status & counters inputs (aclk domain)
     input  wire        st_pll_locked,
@@ -81,6 +83,8 @@ module adsb_csr_mailbox (
     input  wire [31:0] cnt_pkt_sent,
     input  wire [31:0] cnt_pkt_drop,
     input  wire [31:0] cnt_hb_sent,
+    input  wire [31:0] cnt_iq_blk_sent,
+    input  wire [31:0] cnt_iq_drop,
 
     // Sticky overflow flags exported to packetizer
     output reg         sticky_rf_ovf,
@@ -93,7 +97,7 @@ module adsb_csr_mailbox (
     // Suppress unused AXI4-Lite response & reserved command bits cleanly
     /* verilator lint_off UNUSEDSIGNAL */
     wire _unused_ok = &{1'b0, m_axil_bresp, m_axil_rresp, nios_cmd_hold[31:24],
-                        nios_cmd_hold[22:16], mb_addr[1:0], mb_wdata[31:17]};
+                        nios_cmd_hold[22:16], mb_addr[1:0], mb_wdata[31:20]};
     /* verilator lint_on UNUSEDSIGNAL */
 
     // =========================================================================
@@ -189,7 +193,8 @@ module adsb_csr_mailbox (
     endfunction
 
     wire [31:0] shell_ctrl_rd = {
-        15'd0,
+        13'd0,
+        cfg_iq_tap_mode,
         cfg_pre_dc_en,
         1'b0, cfg_sigmf_lshift,
         1'b0, cfg_rf_lshift,
@@ -257,14 +262,17 @@ module adsb_csr_mailbox (
             cfg_sigmf_pace_div       <= 16'd16;       // 128 MHz / 16 = 8.000 Msps
             cfg_flush_timeout_cycles <= 24'd256000;   // 2.0 ms @ 128 MHz
             cfg_hb_period_cycles     <= 32'd32000000; // 250 ms @ 128 MHz
+            cfg_iq_tap_mode          <= 2'd0;         // TAP_OFF by default
+            cfg_iq_snap_trig_pulse   <= 1'b0;
 
             sticky_rf_ovf            <= 1'b0;
             sticky_pkt_drop          <= 1'b0;
         end else begin
             // Default W1P pulses low
-            cfg_sw_flush_pulse   <= 1'b0;
-            cfg_mode_reset_pulse <= 1'b0;
-            core_soft_rst_ack    <= 1'b0;
+            cfg_sw_flush_pulse     <= 1'b0;
+            cfg_mode_reset_pulse   <= 1'b0;
+            cfg_iq_snap_trig_pulse <= 1'b0;
+            core_soft_rst_ack      <= 1'b0;
 
             // Sticky overflow latches
             if (ev_rf_ovf_pulse)   sticky_rf_ovf   <= 1'b1;
@@ -309,6 +317,8 @@ module adsb_csr_mailbox (
                                         cfg_rf_lshift    <= clamp_shift4(mb_wdata[11:8]);
                                         cfg_sigmf_lshift <= clamp_shift4(mb_wdata[15:12]);
                                         cfg_pre_dc_en    <= mb_wdata[16];
+                                        cfg_iq_tap_mode  <= mb_wdata[18:17];
+                                        if (mb_wdata[19]) cfg_iq_snap_trig_pulse <= 1'b1;
                                     end
                                     6'h02: begin // 0x08 SIGMF_PACE
                                         cfg_sigmf_pace_div <= (mb_wdata[15:0] == 16'd0) ? 16'd1 : mb_wdata[15:0];
@@ -341,6 +351,8 @@ module adsb_csr_mailbox (
                                     6'h09:   shell_rd_mux_r <= cnt_pkt_sent;
                                     6'h0A:   shell_rd_mux_r <= cnt_pkt_drop;
                                     6'h0B:   shell_rd_mux_r <= cnt_hb_sent;
+                                    6'h0C:   shell_rd_mux_r <= cnt_iq_blk_sent;
+                                    6'h0D:   shell_rd_mux_r <= cnt_iq_drop;
                                     default: shell_rd_mux_r <= 32'd0;
                                 endcase
                                 fsm_state <= ST_SHELL_RD;

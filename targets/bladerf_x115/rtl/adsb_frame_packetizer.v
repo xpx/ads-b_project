@@ -50,11 +50,23 @@ module adsb_frame_packetizer (
     // Event pulses
     output reg         ev_pkt_sent_pulse,
     output reg         ev_pkt_drop_pulse,
-    output reg         ev_hb_sent_pulse
+    output reg         ev_hb_sent_pulse,
+
+    // Optional post-DDC IQ tap block input (aclk domain)
+    input  wire        iq_blk_req,
+    input  wire [47:0] iq_blk_first_scnt,
+    input  wire [15:0] iq_blk_num_words,
+    input  wire [1:0]  iq_blk_tap_mode,
+    output wire        iq_blk_ack,
+    input  wire [31:0] iq_data_in,
+    input  wire        iq_data_valid,
+    output wire        iq_data_rd,
+    output reg         ev_iq_blk_sent_pulse
 );
-    localparam [31:0] ADSB_MAGIC  = 32'h4144_5342; // "ADSB"
-    localparam [7:0]  REC_DATA    = 8'h01;
-    localparam [7:0]  REC_HB      = 8'h02;
+    localparam [31:0] ADSB_MAGIC   = 32'h4144_5342; // "ADSB"
+    localparam [7:0]  REC_DATA     = 8'h01;
+    localparam [7:0]  REC_HB       = 8'h02;
+    localparam [7:0]  REC_IQ_BLOCK = 8'h03;
 
     // IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320) over 32-bit little-endian word
     function [31:0] crc32_step_word;
@@ -89,18 +101,25 @@ module adsb_frame_packetizer (
     //    Pipelined emit_word_r isolates the 16:1 record mux from the 32-bit CRC-32 XOR tree
     //    so both stages close >150 MHz on Cyclone IV E -8.
     // =========================================================================
-    localparam [1:0]
-        ST_IDLE    = 2'd0,
-        ST_PRELOAD = 2'd1,
-        ST_EMIT    = 2'd2,
-        ST_FLUSH   = 2'd3;
+    localparam [2:0]
+        ST_IDLE    = 3'd0,
+        ST_PRELOAD = 3'd1,
+        ST_EMIT    = 3'd2,
+        ST_FLUSH   = 3'd3,
+        ST_IQ_HDR  = 3'd4,
+        ST_IQ_DATA = 3'd5,
+        ST_IQ_CRC  = 3'd6;
 
-    reg [1:0]  state;
+    reg [2:0]  state;
     reg [3:0]  word_idx;
     reg        emit_is_hb;
     reg [15:0] rec_seq;
     reg [31:0] crc_reg;
     reg [31:0] emit_word_r;
+    reg [47:0] snap_iq_scnt;
+    reg [15:0] snap_iq_nwords;
+    reg [1:0]  snap_iq_mode;
+    reg [15:0] iq_words_left;
 
     // Latched snapshot for the record currently being emitted
     reg [31:0] snap_beats [0:7];
@@ -169,10 +188,24 @@ module adsb_frame_packetizer (
         snap_sample_cnt, snap_rf_ovf, snap_pkt_drop, snap_ddc_en, snap_pll_lock
     );
 
-    assign m_axis_tvalid = enable_pkt && fx3_rx_en && ((state == ST_EMIT) || (state == ST_FLUSH));
-    assign m_axis_tdata  = (state == ST_EMIT) ? ((word_idx == 4'd15) ? ~crc_reg : emit_word_r) : 32'h0000_0000;
+    wire state_valid = (state == ST_EMIT) ||
+                       (state == ST_FLUSH) ||
+                       (state == ST_IQ_HDR) ||
+                       ((state == ST_IQ_DATA) && iq_data_valid) ||
+                       (state == ST_IQ_CRC);
+
+    assign m_axis_tvalid = enable_pkt && fx3_rx_en && state_valid;
+    assign m_axis_tdata  = (state == ST_EMIT)    ? ((word_idx == 4'd15) ? ~crc_reg : emit_word_r) :
+                           (state == ST_IQ_HDR)  ? emit_word_r :
+                           (state == ST_IQ_DATA) ? iq_data_in :
+                           (state == ST_IQ_CRC)  ? ~crc_reg :
+                                                   32'h0000_0000;
 
     wire out_fire = m_axis_tvalid && m_axis_tready;
+
+    assign iq_blk_ack = enable_pkt && fx3_rx_en && (state == ST_IDLE) &&
+                        !frame_full && !hb_due && !drain_flush_req && iq_blk_req;
+    assign iq_data_rd = out_fire && (state == ST_IQ_DATA);
 
     integer j;
 
@@ -189,27 +222,33 @@ module adsb_frame_packetizer (
             emit_is_hb        <= 1'b0;
             rec_seq           <= 16'd0;
             crc_reg           <= 32'hFFFF_FFFF;
-            emit_word_r       <= ADSB_MAGIC;
-            snap_sample_cnt   <= 48'd0;
-            snap_rf_ovf       <= 32'd0;
-            snap_pkt_drop     <= 32'd0;
-            snap_seq          <= 16'd0;
-            snap_flags        <= 4'd0;
-            snap_mode         <= 2'd0;
-            snap_ddc_en       <= 1'b0;
-            snap_pll_lock     <= 1'b0;
-            dma_word_idx      <= 11'd0;
-            idle_cnt          <= 24'd0;
-            hb_cnt            <= 32'd0;
-            hb_due            <= 1'b0;
-            sw_flush_pend     <= 1'b0;
-            ev_pkt_sent_pulse <= 1'b0;
-            ev_pkt_drop_pulse <= 1'b0;
-            ev_hb_sent_pulse  <= 1'b0;
+            emit_word_r          <= ADSB_MAGIC;
+            snap_iq_scnt         <= 48'd0;
+            snap_iq_nwords       <= 16'd0;
+            snap_iq_mode         <= 2'd0;
+            iq_words_left        <= 16'd0;
+            snap_sample_cnt      <= 48'd0;
+            snap_rf_ovf          <= 32'd0;
+            snap_pkt_drop        <= 32'd0;
+            snap_seq             <= 16'd0;
+            snap_flags           <= 4'd0;
+            snap_mode            <= 2'd0;
+            snap_ddc_en          <= 1'b0;
+            snap_pll_lock        <= 1'b0;
+            dma_word_idx         <= 11'd0;
+            idle_cnt             <= 24'd0;
+            hb_cnt               <= 32'd0;
+            hb_due               <= 1'b0;
+            sw_flush_pend        <= 1'b0;
+            ev_pkt_sent_pulse    <= 1'b0;
+            ev_pkt_drop_pulse    <= 1'b0;
+            ev_hb_sent_pulse     <= 1'b0;
+            ev_iq_blk_sent_pulse <= 1'b0;
         end else begin
-            ev_pkt_sent_pulse <= 1'b0;
-            ev_pkt_drop_pulse <= 1'b0;
-            ev_hb_sent_pulse  <= 1'b0;
+            ev_pkt_sent_pulse    <= 1'b0;
+            ev_pkt_drop_pulse    <= 1'b0;
+            ev_hb_sent_pulse     <= 1'b0;
+            ev_iq_blk_sent_pulse <= 1'b0;
 
             if (sw_flush_pulse) begin
                 sw_flush_pend <= 1'b1;
@@ -303,6 +342,20 @@ module adsb_frame_packetizer (
                             emit_word_r     <= ADSB_MAGIC;
                             idle_cnt        <= 24'd0;
                             state           <= ST_PRELOAD;
+                        end else if (iq_blk_req && !drain_flush_req) begin
+                            // Snapshot IQ block header (4 header words + N IQ words + 1 CRC-32)
+                            snap_iq_scnt   <= iq_blk_first_scnt;
+                            snap_iq_nwords <= iq_blk_num_words;
+                            snap_iq_mode   <= iq_blk_tap_mode;
+                            snap_seq       <= rec_seq;
+                            snap_flags     <= {sticky_pkt_drop, sticky_rf_ovf, ddc_enable, pll_locked};
+                            snap_mode      <= active_mode;
+                            rec_seq        <= rec_seq + 16'd1;
+                            word_idx       <= 4'd0;
+                            crc_reg        <= 32'hFFFF_FFFF;
+                            emit_word_r    <= ADSB_MAGIC;
+                            idle_cnt       <= 24'd0;
+                            state          <= ST_IQ_HDR;
                         end else if (dma_non_zero) begin
                             if (drain_flush_req || sw_flush_pend ||
                                 (flush_timeout_cycles == 24'd0) ||
@@ -347,6 +400,50 @@ module adsb_frame_packetizer (
                             if (((dma_word_idx + 11'd1) & dma_word_mask) == 11'd0) begin
                                 state <= ST_IDLE;
                             end
+                        end
+                    end
+
+                    ST_IQ_HDR: begin
+                        if (out_fire) begin
+                            crc_reg <= crc32_step_word(crc_reg, emit_word_r);
+                            case (word_idx)
+                                4'd0: begin
+                                    emit_word_r <= {REC_IQ_BLOCK, snap_iq_mode, snap_mode, snap_flags, snap_seq};
+                                    word_idx    <= 4'd1;
+                                end
+                                4'd1: begin
+                                    emit_word_r <= snap_iq_scnt[31:0];
+                                    word_idx    <= 4'd2;
+                                end
+                                4'd2: begin
+                                    emit_word_r <= {snap_iq_nwords, snap_iq_scnt[47:32]};
+                                    word_idx    <= 4'd3;
+                                end
+                                default: begin
+                                    iq_words_left <= snap_iq_nwords;
+                                    word_idx      <= 4'd0;
+                                    state         <= (snap_iq_nwords != 16'd0) ? ST_IQ_DATA : ST_IQ_CRC;
+                                end
+                            endcase
+                        end
+                    end
+
+                    ST_IQ_DATA: begin
+                        if (out_fire) begin
+                            crc_reg <= crc32_step_word(crc_reg, iq_data_in);
+                            if (iq_words_left > 16'd1) begin
+                                iq_words_left <= iq_words_left - 16'd1;
+                            end else begin
+                                iq_words_left <= 16'd0;
+                                state         <= ST_IQ_CRC;
+                            end
+                        end
+                    end
+
+                    ST_IQ_CRC: begin
+                        if (out_fire) begin
+                            ev_iq_blk_sent_pulse <= 1'b1;
+                            state                <= ST_IDLE;
                         end
                     end
 

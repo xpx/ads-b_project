@@ -30,6 +30,7 @@ def test_bladerf_x115_shell_cocotb_suite(rtl_generated_dir: Path, tmp_path: Path
         BLADERF_RTL_DIR / "adsb_async_fifo.v",
         BLADERF_RTL_DIR / "adsb_hb_ddc2x.v",
         BLADERF_RTL_DIR / "adsb_csr_mailbox.v",
+        BLADERF_RTL_DIR / "adsb_iq_tap.v",
         BLADERF_RTL_DIR / "adsb_frame_packetizer.v",
         BLADERF_RTL_DIR / "adsb_bladerf_x115_shell.v",
     ]

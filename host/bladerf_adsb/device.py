@@ -54,6 +54,8 @@ SHELL_REG_CNT_RF_OVF = 0x20
 SHELL_REG_CNT_PKT_SENT = 0x24
 SHELL_REG_CNT_PKT_DROP = 0x28
 SHELL_REG_CNT_HB_SENT = 0x2C
+SHELL_REG_CNT_IQ_BLK_SENT = 0x30
+SHELL_REG_CNT_IQ_DROP = 0x34
 
 # libbladeRF constants (bladerf1 / libbladeRF 2.x ABI)
 BLADERF_CHANNEL_RX0 = 0x0
@@ -68,6 +70,21 @@ class RxMode(IntEnum):
     RAW_IQ_PASSTHROUGH = 0
     ADSB_RF_LIVE = 1
     ADSB_SIGMF_REPLAY = 2
+
+
+class IqTapMode(IntEnum):
+    OFF = 0
+    CONTINUOUS = 1
+    SNAPSHOT = 2
+    ON_FRAME = 3
+
+
+IQ_TAP_MODE_NAMES: dict[str, IqTapMode] = {
+    "off": IqTapMode.OFF,
+    "continuous": IqTapMode.CONTINUOUS,
+    "snapshot": IqTapMode.SNAPSHOT,
+    "on-frame": IqTapMode.ON_FRAME,
+}
 
 
 class DdcMixMode(IntEnum):
@@ -665,9 +682,33 @@ class AdsbBladeRfController:
             force_reset=True,
         )
 
+    def set_iq_tap_mode(self, mode: str | IqTapMode) -> IqTapMode:
+        """Select runtime post-DDC IQ tap mode (off|continuous|snapshot|on-frame)."""
+        if isinstance(mode, str):
+            key = mode.strip().lower()
+            if key not in IQ_TAP_MODE_NAMES:
+                raise ValueError(
+                    f"Unknown IQ tap mode {mode!r}; expected {sorted(IQ_TAP_MODE_NAMES)}"
+                )
+            tap_mode = IQ_TAP_MODE_NAMES[key]
+        else:
+            tap_mode = IqTapMode(mode)
+        ctrl = self.csr_read(BANK_SHELL, SHELL_REG_CTRL)
+        # Preserve all other config bits, clear W1P bits [5:4] and [19], update [18:17]
+        ctrl = (ctrl & ~((0x3 << 4) | (0x7 << 17))) | ((int(tap_mode) & 0x3) << 17)
+        self.csr_write(BANK_SHELL, SHELL_REG_CTRL, ctrl)
+        return tap_mode
+
+    def trigger_iq_snapshot(self) -> None:
+        """Pulse CSR W1P bit 19 to freeze and drain an 8,192-sample (1.024 ms) IQ snapshot."""
+        ctrl = self.csr_read(BANK_SHELL, SHELL_REG_CTRL)
+        # Ensure tap mode is SNAPSHOT (2) and pulse bit 19 without pulsing reset/flush bits
+        ctrl = (ctrl & ~((0x3 << 4) | (0x7 << 17))) | (int(IqTapMode.SNAPSHOT) << 17) | (1 << 19)
+        self.csr_write(BANK_SHELL, SHELL_REG_CTRL, ctrl)
+
     def flush_dma_now(self) -> None:
         ctrl = self.csr_read(BANK_SHELL, SHELL_REG_CTRL)
-        self.csr_write(BANK_SHELL, SHELL_REG_CTRL, ctrl | (1 << 4))
+        self.csr_write(BANK_SHELL, SHELL_REG_CTRL, (ctrl & ~(1 << 5) & ~(1 << 19)) | (1 << 4))
 
     def dump_status(self) -> dict[str, Any]:
         shell_status = self.csr_read(BANK_SHELL, SHELL_REG_STATUS)
@@ -691,12 +732,15 @@ class AdsbBladeRfController:
             "rf_lshift": (shell_ctrl >> 8) & 0xF,
             "sigmf_lshift": (shell_ctrl >> 12) & 0xF,
             "pre_dc_en": bool((shell_ctrl >> 16) & 1),
+            "iq_tap_mode": IqTapMode((shell_ctrl >> 17) & 0x3).name,
             "cnt_rf_samples": self.csr_read(BANK_SHELL, SHELL_REG_CNT_RF_SAMPLES),
             "cnt_sigmf_samples": self.csr_read(BANK_SHELL, SHELL_REG_CNT_SIGMF_SAMPLES),
             "cnt_rf_ovf": self.csr_read(BANK_SHELL, SHELL_REG_CNT_RF_OVF),
             "cnt_pkt_sent": self.csr_read(BANK_SHELL, SHELL_REG_CNT_PKT_SENT),
             "cnt_pkt_drop": self.csr_read(BANK_SHELL, SHELL_REG_CNT_PKT_DROP),
             "cnt_hb_sent": self.csr_read(BANK_SHELL, SHELL_REG_CNT_HB_SENT),
+            "cnt_iq_blk_sent": self.csr_read(BANK_SHELL, SHELL_REG_CNT_IQ_BLK_SENT),
+            "cnt_iq_drop": self.csr_read(BANK_SHELL, SHELL_REG_CNT_IQ_DROP),
             "core_frames_out": self.csr_read(BANK_CORE, CORE_REG_CNT_FRAMES_OUT),
             "core_frame_drop": self.csr_read(BANK_CORE, CORE_REG_CNT_FRAME_DROP),
             "core_trig_rx": self.csr_read(BANK_CORE, CORE_REG_CNT_TRIG_RX),

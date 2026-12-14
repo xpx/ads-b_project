@@ -44,6 +44,7 @@ set_global_assignment -name VERILOG_FILE [file normalize [file join $adsb_dir Ad
 set_global_assignment -name VERILOG_FILE [file normalize [file join $adsb_dir adsb_async_fifo.v]]
 set_global_assignment -name VERILOG_FILE [file normalize [file join $adsb_dir adsb_hb_ddc2x.v]]
 set_global_assignment -name VERILOG_FILE [file normalize [file join $adsb_dir adsb_csr_mailbox.v]]
+set_global_assignment -name VERILOG_FILE [file normalize [file join $adsb_dir adsb_iq_tap.v]]
 set_global_assignment -name VERILOG_FILE [file normalize [file join $adsb_dir adsb_frame_packetizer.v]]
 set_global_assignment -name VERILOG_FILE [file normalize [file join $adsb_dir adsb_bladerf_x115_shell.v]]
 
