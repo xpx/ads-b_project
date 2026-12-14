@@ -65,16 +65,42 @@ Build the pinned toolchain container (OSS CAD Suite `2026-12-12`, JDK 21 + pre-w
 ./docker/run.sh pytest -v sim/tests/unit/test_fusesoc_and_canary.py
 ```
 
+## Quick Start (Step 4: Nuand bladeRF 1.0 x115 Deployment & Host CLI)
+
+Requires Quartus Prime Lite 22.1std installers placed under `tools/` (built into `adsb-quartus-lite:22.1std`) and `libbladeRF` on the host PC for live hardware operation:
+
+```bash
+# Build the Dockerized Quartus Prime Lite 22.1std + Cyclone IV + Nios II EDS image
+./docker/run_quartus.sh --build
+
+# Strict Verilator lint, multi-clock cocotb shell verification, and host unit tests
+uv run fusesoc --config fusesoc.conf run --target=lint adsb:boards:bladerf_x115:0.1.0
+uv run pytest -v -s -m rtl sim/tests/bladerf_x115/test_bladerf_shell_rtl.py
+uv run pytest -v sim/tests/bladerf_x115/test_bladerf_host.py
+
+# Build the bladeRF 1.0 x115 bitstream (build/bladerf_x115/out/adsb_more1090x115.rbf) and check reports
+./targets/bladerf_x115/build_bladerf_x115.sh --docker
+uv run python targets/bladerf_x115/check_quartus_reports.py build/bladerf_x115/out/
+
+# Host CLI (adsb-bladerf): load bitstream, run live RF or deterministic SigMF replay, and live control
+adsb-bladerf load --rbf build/bladerf_x115/out/adsb_more1090x115.rbf
+adsb-bladerf rf --lo-profile +500k --beast-listen 0.0.0.0:30005 --avr-listen 0.0.0.0:30002 --print-frames
+adsb-bladerf sigmf path/to/capture.sigmf-meta --verify-golden
+adsb-bladerf run --lo-profile +4m --beast-listen 0.0.0.0:30005 --ctl-sock /tmp/adsb_bladerf.sock
+adsb-bladerf ctl --sock /tmp/adsb_bladerf.sock status
+```
+
 ## Repository Structure
 
 ```text
 ads-b_project/
 ├── hw/spinal/             # Step 2: SpinalHDL RTL (core/, dsp/, cdc/)
 ├── rtl/generated/         # .gitignore'd build output (FuseSoC spinal_gen.py)
-├── targets/               # FuseSoC manifests & per-board vendor shells
+├── targets/               # FuseSoC manifests & per-board vendor shells (ulx3s_85f, bladerf_x115)
+├── host/bladerf_adsb/     # Step 4: Host PC libbladeRF CLI, SigMF streamer & Beast/AVR TCP
 ├── sim/
 │   ├── golden_model/      # Step 1: Bit-accurate Python/NumPy fixed-point model
-│   ├── tests/             # pytest unit, directed, and Monte Carlo suites
+│   ├── tests/             # pytest unit, directed, Monte Carlo, and bladeRF shell/host suites
 │   └── verilator_harness/ # Step 2/3: Non-tracing -O3 C++ Verilator harness
 └── doc/                   # Research, architecture, tool flow, and design log
 ```

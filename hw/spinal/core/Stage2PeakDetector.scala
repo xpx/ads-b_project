@@ -376,7 +376,12 @@ class Stage2PeakDetector(val cfg: AdsbRxConfig) extends Component {
 
     val scanIdx     = RegInit(U(0, 7 bits))
     val scanCntReg  = RegInit(U(0, 11 bits))
+    val scanCntPrev = RegInit(U(0, 11 bits))
     val scanCum     = RegInit(U(0, 11 bits))
+    val scanCumPrev = RegInit(U(0, 11 bits))
+    val scanEnA     = RegInit(False)
+    val scanEnB     = RegInit(False)
+    val scanEnC     = RegInit(False)
     val medFound    = RegInit(False)
     val medBucket   = RegInit(U(0, 7 bits))
     val medCumBef   = RegInit(U(0, 11 bits))
@@ -633,9 +638,15 @@ class Stage2PeakDetector(val cfg: AdsbRxConfig) extends Component {
         fsmBoot.finBestPp    := peakBoot.pBin1
       }
       fsmBoot.scanIdx          := 0
+      fsmBoot.scanEnA          := False
+      fsmBoot.scanEnB          := False
+      fsmBoot.scanEnC          := False
       spurPipeBoot.histRdAddrR := 0
       histScanMode             := True
       fsmBoot.scanCum          := 0
+      fsmBoot.scanCumPrev      := 0
+      fsmBoot.scanCntReg       := 0
+      fsmBoot.scanCntPrev      := 0
       fsmBoot.medFound         := False
       fsmBoot.medBucket        := 0
       fsmBoot.medCumBef        := 0
@@ -643,26 +654,35 @@ class Stage2PeakDetector(val cfg: AdsbRxConfig) extends Component {
       goto(sScanHistPipe)
     }
 
-    // Pipelined 1-cycle/bin scan+clear of 74 histogram bins (direct FF -> histMem.readSync, 0 MUX/CCU!)
+    // 3-stage pipelined scan+clear of 74 histogram bins (1 carry chain/cycle, direct 1-bit FF enables!)
     sScanHistPipe.whenIsActive {
-      val idx = fsmBoot.scanIdx // 0..74
-      when(idx > U(0, 7 bits)) {
-        val prevIdx = (idx - U(1, 7 bits))
-        val cnt     = histRdSync
-        val target  = histArea.cfarCount(histArea.cfarCount.getWidth - 1 downto 1)
-        val nextC   = fsmBoot.scanCum + cnt
-        histClearEn   := True
-        histClearAddr := prevIdx
-        when(!fsmBoot.medFound && (nextC > target)) {
-          fsmBoot.medFound  := True
-          fsmBoot.medBucket := prevIdx
-          fsmBoot.medCumBef := fsmBoot.scanCum
-          // scanCum <= target and scanCum + cnt > target strictly implies cnt >= 1 (removes medCntB.LSR!)
-          fsmBoot.medCntB   := cnt
-        }
-        fsmBoot.scanCum := nextC
+      val idx = fsmBoot.scanIdx // 0..76
+      fsmBoot.scanEnA := (idx < U(74, 7 bits))
+      fsmBoot.scanEnB := fsmBoot.scanEnA
+      fsmBoot.scanEnC := fsmBoot.scanEnB
+
+      when(fsmBoot.scanEnA) {
+        fsmBoot.scanCntReg := histRdSync
+        histClearEn        := True
+        histClearAddr      := (idx - U(1, 7 bits))
       }
-      when(idx === U(74, 7 bits)) {
+      when(fsmBoot.scanEnB) {
+        fsmBoot.scanCumPrev := fsmBoot.scanCum
+        fsmBoot.scanCntPrev := fsmBoot.scanCntReg
+        fsmBoot.scanCum     := fsmBoot.scanCum + fsmBoot.scanCntReg
+      }
+      when(fsmBoot.scanEnC) {
+        val bucketIdx = (idx - U(3, 7 bits))
+        val target    = histArea.cfarCount(histArea.cfarCount.getWidth - 1 downto 1)
+        when(!fsmBoot.medFound && (fsmBoot.scanCum > target)) {
+          fsmBoot.medFound  := True
+          fsmBoot.medBucket := bucketIdx
+          fsmBoot.medCumBef := fsmBoot.scanCumPrev
+          // scanCumPrev <= target and scanCumPrev + scanCntPrev > target strictly implies scanCntPrev >= 1
+          fsmBoot.medCntB   := fsmBoot.scanCntPrev
+        }
+      }
+      when(idx === U(76, 7 bits)) {
         histScanMode := False
         goto(sScanHistDone1)
       } otherwise {

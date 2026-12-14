@@ -26,7 +26,9 @@ simWorkspace/
 *.ghw
 sim/datasets/
 
-# Vendor FPGA tool artifacts (Vivado / Quartus / Libero / FuseSoC)
+# Vendor FPGA tool artifacts & local installers (Vivado / Quartus / Libero / FuseSoC)
+tools/
+docker/quartus_installers/
 build/
 *.jou
 *.log

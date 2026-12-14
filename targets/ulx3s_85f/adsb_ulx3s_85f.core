@@ -53,7 +53,7 @@ targets:
           - --placer-heap-critexp
           - "3"
           - --seed
-          - "13"
+          - "29"
           - --pre-pack
           - src/adsb_boards_ulx3s_85f_0.1.0/ecp5_pack_regs.py
           - --report

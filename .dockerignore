@@ -1,6 +1,8 @@
 .git/
 .venv/
 build/
+tools/
+docker/quartus_installers/
 rtl/generated/
 hw/spinal/out/
 hw/spinal/.mill/

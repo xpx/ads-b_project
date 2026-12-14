@@ -699,18 +699,18 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
     val pD2    = RegNext(pD1, init = U(0, 4 bits))
     val pD3    = RegNext(pD2, init = U(0, 4 bits))
     val pD4    = RegNext(pD3, init = U(0, 4 bits))
-    // Delay binK (0..1791) and winStart through 14 pipeline stages:
-    // 2 (BRAM) + 2 (2-stage rotator) + 2 (pre-add+rnd) + 2 (DspMul18) + 2 (sum tree) + 2 (Q5.16) + 2 (Q4.14) = 14 cycles
-    val kPipe = Vec(RegInit(U(0, 11 bits)), 14)
+    // Delay binK (0..1791) and winStart through 15 pipeline stages:
+    // 2 (BRAM) + 2 (2-stage rotator) + 2 (pre-add+rnd) + 2 (DspMul18) + 3 (2-in sum tree) + 2 (Q5.16) + 2 (Q4.14) = 15 cycles
+    val kPipe = Vec(RegInit(U(0, 11 bits)), 15)
     kPipe(0) := combBoot.rdAddr
-    for (i <- 1 until 14) kPipe(i) := kPipe(i - 1)
-    val wsPipe = Vec(RegInit(U(0, 48 bits)), 14)
+    for (i <- 1 until 15) kPipe(i) := kPipe(i - 1)
+    val wsPipe = Vec(RegInit(U(0, 48 bits)), 15)
     wsPipe(0) := combBoot.winStart
-    for (i <- 1 until 14) wsPipe(i) := wsPipe(i - 1)
+    for (i <- 1 until 15) wsPipe(i) := wsPipe(i - 1)
   }
 
-  val combValPipe = RegInit(U(0, 14 bits))
-  when(io.softReset) { combValPipe := 0 } otherwise { combValPipe := (combValPipe(12 downto 0) ## combActive).asUInt }
+  val combValPipe = RegInit(U(0, 15 bits))
+  when(io.softReset) { combValPipe := 0 } otherwise { combValPipe := (combValPipe(13 downto 0) ## combActive).asUInt }
 
   // Stages 3..4: 2-stage 4:1 -> 2:1 pipelined cyclic barrel rotator (cuts 8.03 ns cross-BRAM 8:1 MUX!)
   val tapsLo = Vec(Reg(ComplexSInt(18)), 7)
@@ -795,18 +795,25 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
     mulVI(bIdx).io.a := vIReg(bIdx); mulVI(bIdx).io.b := sTwNegReg(bIdx)
   }
 
-  // Stage 8..9: Pipelined 2-stage 39-bit accumulation with z0 << 16 (cuts 7-term adder tree in half)
-  val accReA   = RegNext((z0D4.re.resize(39 bits) |<< 16) + mulUR(0).io.p.resize(39 bits) + mulUI(0).io.p.resize(39 bits))
+  // Stage 8..10: Pure 2-input 3-stage 39-bit binary adder tree (1 carry chain per cycle for 4-LUT FPGAs)
+  val z0ReD5   = RegNext(z0D4.re)
+  val z0ImD5   = RegNext(z0D4.im)
+  val accReA   = RegNext(mulUR(0).io.p.resize(39 bits) + mulUI(0).io.p.resize(39 bits))
   val accReB   = RegNext(mulUR(1).io.p.resize(39 bits) + mulUI(1).io.p.resize(39 bits))
   val accReC   = RegNext(mulUR(2).io.p.resize(39 bits) + mulUI(2).io.p.resize(39 bits))
-  val accImA   = RegNext((z0D4.im.resize(39 bits) |<< 16) + mulVR(0).io.p.resize(39 bits) + mulVI(0).io.p.resize(39 bits))
+  val accImA   = RegNext(mulVR(0).io.p.resize(39 bits) + mulVI(0).io.p.resize(39 bits))
   val accImB   = RegNext(mulVR(1).io.p.resize(39 bits) + mulVI(1).io.p.resize(39 bits))
   val accImC   = RegNext(mulVR(2).io.p.resize(39 bits) + mulVI(2).io.p.resize(39 bits))
 
-  val accReReg = RegNext(accReA + accReB + accReC)
-  val accImReg = RegNext(accImA + accImB + accImC)
+  val accReAB  = RegNext(accReA + accReB)
+  val accReCZ  = RegNext(accReC + (z0ReD5.resize(39 bits) |<< 16))
+  val accImAB  = RegNext(accImA + accImB)
+  val accImCZ  = RegNext(accImC + (z0ImD5.resize(39 bits) |<< 16))
 
-  // Stage 10..13: Split 39b rnd -> 21b sat -> Q4.14 rnd -> 18b sat (cuts 8.45 ns magRe18/magIm18!)
+  val accReReg = RegNext(accReAB + accReCZ)
+  val accImReg = RegNext(accImAB + accImCZ)
+
+  // Stage 11..14: Split 39b rnd -> 21b sat -> Q4.14 rnd -> 18b sat (cuts 8.45 ns magRe18/magIm18!)
   val rndRe24  = RegNext(FixedPointOps.roundConvergentShift(accReReg, 16))
   val rndIm24  = RegNext(FixedPointOps.roundConvergentShift(accImReg, 16))
   val combRe21 = RegNext(FixedPointOps.satSigned(rndRe24, 21))
@@ -816,9 +823,9 @@ class Stage1OverlappedFft(val cfg: AdsbRxConfig) extends Component {
   val magRe18  = RegNext(FixedPointOps.satSigned(magRndRe, 18))
   val magIm18  = RegNext(FixedPointOps.satSigned(magRndIm, 18))
 
-  io.outValid    := combValPipe(13)
-  io.outBinK     := cPipeBoot.kPipe(13)
-  io.outWinStart := cPipeBoot.wsPipe(13)
+  io.outValid    := combValPipe(14)
+  io.outBinK     := cPipeBoot.kPipe(14)
+  io.outWinStart := cPipeBoot.wsPipe(14)
   io.outMagRe    := magRe18
   io.outMagIm    := magIm18
 }

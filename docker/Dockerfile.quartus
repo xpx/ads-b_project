@@ -1,0 +1,127 @@
+# syntax=docker/dockerfile:1.6
+# Local Quartus Prime Lite (20.1 - 22.1std) + Cyclone IV + Nios II EDS container
+# for building the Nuand bladeRF 1.0 x115 (EP4CE115F23C8) FPGA bitstream.
+#
+# Built via: ./docker/run_quartus.sh --build
+# Reads user-supplied installers from --build-context tools=./tools (never stored in image layers).
+FROM ubuntu:20.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN dpkg --add-architecture i386 && \
+    apt-get update && apt-get install -y --no-install-recommends \
+        bash \
+        bc \
+        build-essential \
+        ca-certificates \
+        cpio \
+        curl \
+        file \
+        gawk \
+        git \
+        locales \
+        make \
+        perl \
+        python3 \
+        python3-pip \
+        rsync \
+        tcl \
+        unzip \
+        wget \
+        libc6:i386 \
+        libstdc++6:i386 \
+        libncurses5:i386 \
+        libtinfo5:i386 \
+        zlib1g:i386 \
+        libx11-6:i386 \
+        libxext6:i386 \
+        libxft2:i386 \
+        libfreetype6:i386 \
+        libexpat1 \
+        libfontconfig1 \
+        libfreetype6 \
+        libglib2.0-0 \
+        libice6 \
+        libncurses5 \
+        libpng16-16 \
+        libsm6 \
+        libtcmalloc-minimal4 \
+        libtinfo5 \
+        libx11-6 \
+        libx11-xcb1 \
+        libxext6 \
+        libxft2 \
+        libxi6 \
+        libxrender1 \
+        libxtst6 \
+        zlib1g \
+    && locale-gen en_US.UTF-8 \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV LANG=en_US.UTF-8 \
+    LANGUAGE=en_US:UTF-8 \
+    LC_ALL=en_US.UTF-8
+
+ARG QUARTUS_INSTALL_ROOT=/opt/intelFPGA_lite
+
+# Install Quartus Prime Lite + Cyclone IV device support + Nios II EDS from bind-mounted tools/.
+# Supports either:
+#   (a) Combined Quartus-lite-*-linux.tar (extracts ONLY QuartusLiteSetup-*.run + cyclone-*.qdz)
+#   (b) Direct QuartusLiteSetup-*-linux.run (or QuartusSetup-*-linux.run) + cyclone-*.qdz
+RUN --mount=type=bind,from=tools,source=.,target=/mnt/tools \
+    set -eux; \
+    mkdir -p /tmp/qinst "${QUARTUS_INSTALL_ROOT}"; \
+    RUN_FILE="$(find /mnt/tools -maxdepth 1 -type f \( -name 'QuartusLiteSetup-*-linux.run' -o -name 'QuartusSetup-*-linux.run' \) | head -n 1 || true)"; \
+    if [ -n "${RUN_FILE}" ]; then \
+        cp "${RUN_FILE}" /tmp/qinst/; \
+        cp /mnt/tools/cyclone-*.qdz /tmp/qinst/ 2>/dev/null || true; \
+    else \
+        TAR_FILE="$(find /mnt/tools -maxdepth 1 -type f -name 'Quartus-lite-*-linux.tar' | head -n 1 || true)"; \
+        test -n "${TAR_FILE}"; \
+        echo "Extracting QuartusLiteSetup + cyclone device support from ${TAR_FILE}..."; \
+        RUN_MEMBER="$(tar -tf "${TAR_FILE}" | grep -E 'QuartusLiteSetup-.*-linux\.run$' | head -n 1)"; \
+        CYC_MEMBER="$(tar -tf "${TAR_FILE}" | grep -E 'cyclone-[0-9].*\.qdz$' | head -n 1 || true)"; \
+        tar -xf "${TAR_FILE}" -C /tmp/qinst --strip-components=1 "${RUN_MEMBER}"; \
+        if ls /mnt/tools/cyclone-*.qdz >/dev/null 2>&1; then \
+            cp /mnt/tools/cyclone-*.qdz /tmp/qinst/; \
+        elif [ -n "${CYC_MEMBER}" ]; then \
+            tar -xf "${TAR_FILE}" -C /tmp/qinst --strip-components=1 "${CYC_MEMBER}"; \
+        fi; \
+    fi; \
+    INSTALLER="$(find /tmp/qinst -maxdepth 1 -type f -name 'Quartus*Setup-*-linux.run' | head -n 1)"; \
+    chmod +x "${INSTALLER}"; \
+    ls -lh /tmp/qinst; \
+    "${INSTALLER}" \
+        --mode unattended \
+        --unattendedmodeui none \
+        --accept_eula 1 \
+        --installdir "${QUARTUS_INSTALL_ROOT}" \
+        --disable-components quartus_help,questa_fse,questa_fe,quartus_update,arria_lite,cyclone10lp,cyclonev,max,max10; \
+    rm -rf /tmp/qinst; \
+    # Normalize symlink /opt/quartus_current -> installed version directory
+    QDIR="$(find "${QUARTUS_INSTALL_ROOT}" -maxdepth 2 -type d -name quartus | head -n 1)"; \
+    test -n "${QDIR}"; \
+    VER_ROOT="$(dirname "${QDIR}")"; \
+    ln -s "${VER_ROOT}" /opt/quartus_current; \
+    ls -la /opt/quartus_current /opt/quartus_current/quartus/bin /opt/quartus_current/nios2eds
+
+# Fix Intel installer permissions ONLY on files/dirs missing world-read (avoids 14 GB overlayfs copy-up)
+RUN find "${QUARTUS_INSTALL_ROOT}" \( \( -type f ! -perm -o=r \) -o \( -type d ! -perm -o=rx \) \) -exec chmod a+rX {} +
+
+# Nios II EDS GNU binutils runtime dependencies (libfl.so.2 for nios2-elf-ar, libncursesw.so.5 for gdb)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libfl2 \
+        libncursesw5 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Sanity check that quartus_sh + Nios II EDS + Cyclone IV device files are installed
+RUN test -x /opt/quartus_current/quartus/bin/quartus_sh && \
+    test -f /opt/quartus_current/nios2eds/nios2_command_shell.sh && \
+    /opt/quartus_current/quartus/bin/quartus_sh --version
+
+ENV QUARTUS_ROOTDIR=/opt/quartus_current/quartus \
+    SOPC_KIT_NIOS2=/opt/quartus_current/nios2eds \
+    PATH="/opt/quartus_current/quartus/bin:/opt/quartus_current/quartus/sopc_builder/bin:/opt/quartus_current/nios2eds/bin:/opt/quartus_current/nios2eds/bin/gnu/H-x86_64-pc-linux-gnu:${PATH}"
+
+WORKDIR /work
+CMD ["/bin/bash"]

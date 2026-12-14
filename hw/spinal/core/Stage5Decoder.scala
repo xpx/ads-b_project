@@ -338,15 +338,15 @@ class Stage5Decoder(
     stBoot.cFlip1D5  := stBoot.cFlip1D4
     stBoot.cSrD5     := stBoot.cSrD4
     stBoot.cSynZD5   := stBoot.cSynZD4
-    stBoot.c1BitD5   := stBoot.cHitD4 && (stBoot.cPos2D4 === U(RomGenerator.EmptyPos, 7 bits))
-    stBoot.c2BitD5   := stBoot.cHitD4 && (stBoot.cPos2D4 =/= U(RomGenerator.EmptyPos, 7 bits))
+    stBoot.c1BitD5   := stBoot.cHitD4 && (stBoot.cPos2D4 === U(RomGenerator.EmptyPos, 7 bits)) && io.csr.enable1BitCrc
+    stBoot.c2BitD5   := stBoot.cHitD4 && (stBoot.cPos2D4 =/= U(RomGenerator.EmptyPos, 7 bits)) && io.csr.enable2BitCrc
     stBoot.cPos1D5   := stBoot.cPos1D4
     stBoot.cPos2D5   := stBoot.cPos2D4
     stBoot.cTauD5    := stBoot.cTauD4
     stBoot.cSumLlrD5 := stBoot.cSumLlrD4
     stBoot.cSdcD5    := stBoot.cSdcD4
 
-    // Cycle 12 (corrValPipe(7)): Pure 4-way candidate payload select
+    // Cycle 12 (corrValPipe(7)): Pure 4-way candidate payload select (CSR enables pre-gated in Cycle 11!)
     val candOk   = Bool()
     val errBits  = UInt(2 bits)
     val fixedPay = Bits(112 bits)
@@ -354,11 +354,11 @@ class Stage5Decoder(
       candOk   := True
       errBits  := U(0, 2 bits)
       fixedPay := stBoot.cSrD5
-    } elsewhen (stBoot.c1BitD5 && io.csr.enable1BitCrc) {
+    } elsewhen (stBoot.c1BitD5) {
       candOk   := True
       errBits  := U(1, 2 bits)
       fixedPay := stBoot.cFlip1D5
-    } elsewhen (stBoot.c2BitD5 && io.csr.enable2BitCrc) {
+    } elsewhen (stBoot.c2BitD5) {
       candOk   := True
       errBits  := U(2, 2 bits)
       fixedPay := stBoot.cFlip2D5
@@ -421,6 +421,8 @@ class Stage5Decoder(
     // Soft gate 0-DSP shift-add multiply & pipelined LLR reads
     val sgStep      = RegInit(U(0, 4 bits))
     val sgThresh    = RegInit(U(0, 24 bits))
+    val sgShift     = RegInit(U(0, 24 bits))
+    val sgCoeff     = RegInit(U(0, 8 bits))
     val sgAbsReg    = RegInit(U(0, 21 bits))
     val sgLlr1      = RegInit(U(0, 16 bits))
     val sgLlr2      = RegInit(U(0, 16 bits))
@@ -678,6 +680,8 @@ class Stage5Decoder(
       when((postBoot.curCand.errBits === U(2, 2 bits)) && io.csr.enableSoftGate) {
         postBoot.sgStep   := 0
         postBoot.sgThresh := 0
+        postBoot.sgShift  := postBoot.curCand.sumLlr(postBoot.curCand.sumLlr.getWidth - 1 downto 7).resize(16 bits).resize(24 bits)
+        postBoot.sgCoeff  := io.csr.softGateCoeff
         goto(sSoftGate)
       } otherwise {
         goto(sIcaoRead)
@@ -686,14 +690,14 @@ class Stage5Decoder(
 
     // Soft-magnitude gate (8 cycles: computes softGateCoeff * (sumLlr >> 7) + reads pos1 & pos2 LLRs)
     sSoftGate.whenIsActive {
-      val step       = postBoot.sgStep
-      val meanApprox = postBoot.curCand.sumLlr(postBoot.curCand.sumLlr.getWidth - 1 downto 7).resize(16 bits)
-      // 0-DSP 8-cycle shift-add multiply: softGateCoeff(8b) * meanApprox(16b)
+      val step = postBoot.sgStep
+      // 0-DSP 8-cycle shift-register multiply: softGateCoeff(8b) * meanApprox(16b) (0 barrel shifter!)
       when(step < U(8, 4 bits)) {
-        val bitIdx = step(2 downto 0)
-        when(io.csr.softGateCoeff(bitIdx)) {
-          postBoot.sgThresh := postBoot.sgThresh + (meanApprox.resize(24 bits) |<< bitIdx)
+        when(postBoot.sgCoeff(0)) {
+          postBoot.sgThresh := postBoot.sgThresh + postBoot.sgShift
         }
+        postBoot.sgShift := (postBoot.sgShift(22 downto 0) ## False).asUInt
+        postBoot.sgCoeff := (False ## postBoot.sgCoeff(7 downto 1)).asUInt
       }
       // Overlap 2 mMem reads at step 0 (pos1) and step 1 (pos2) -> 3-cyc mMem rdData valid at step 3 & step 4!
       when(step === U(0, 4 bits)) {
