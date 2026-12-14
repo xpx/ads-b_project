@@ -6,6 +6,7 @@ A vendor-agnostic FPGA implementation and bit-accurate fixed-point reference mod
 
 - [ADS-B Receiver Research](doc/adsb_receiver_research.md)
 - [FPGA Architecture & Sizing Study](doc/fpga_architecture.md)
+- [DSP & SpinalHDL Implementation Guide](doc/dsp_and_spinalhdl_guide.md)
 - [Multi-Vendor FPGA Tool Flow & Verification Guide](doc/tool_flow.md)
 - [Architecture Review & Design Decision Log](doc/architecture_review.md)
 - [Lattice ECP5 ULX3S-85F Resource & Timing Report](doc/ecp5_ulx3s_85f_resource_report.md)
