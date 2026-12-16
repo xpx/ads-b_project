@@ -17,7 +17,7 @@ flowchart TB
     CORE --> MCH["Microchip Shell (Libero Tcl: PF_CCC, PDC/SDC)"]
 ```
 
-- **DSP Core (`hw/spinal/`):** Emits clean, deterministic Verilog-2005 (`AdsbRxCore.v` + static ROM `.hex` files) via FuseSoC's build generator; zero vendor primitives, zero vendor IP wizards.
+- **DSP Core (`fpga/core/`):** Emits clean, deterministic Verilog-2005 (`AdsbRxCore.v` + static ROM `.hex` files) via FuseSoC's build generator; zero vendor primitives, zero vendor IP wizards.
 - **Target Shells (`targets/<board>/`):** Clocking (PLL/MMCM/CCC), 2-FF async-assert/sync-deassert reset bridge gated by PLL `locked`, CDC timing constraints (`.xdc`, `.sdc`, `.lpf`, `.pdc`), and physical I/O (AD9361/AD9363, LMS6002D, FX3 USB 3.0, DDR3/AXI-DMA, UART/SPI/GbE).
 
 ---
@@ -26,7 +26,7 @@ flowchart TB
 
 | Layer | Selected Tools | Role in This Project |
 | :--- | :--- | :--- |
-| **Build & Target Orchestration** | **FuseSoC + Edalize** + **`mill` (`./millw`)** | `targets/fusesoc/generators/spinal_gen.py` invokes `./millw` to elaborate target-parameterized Verilog + `.hex` ROMs into the build directory (never committing stale generated RTL to git). Edalize drives **Verilator, Yosys+nextpnr-ecp5, Vivado, Quartus, and Libero**. |
+| **Build & Target Orchestration** | **FuseSoC + Edalize** + **`mill` (`./millw`)** | `fpga/fusesoc/generators/spinal_gen.py` invokes `./millw` to elaborate target-parameterized Verilog + `.hex` ROMs into the build directory (never committing stale generated RTL to git). Edalize drives **Verilator, Yosys+nextpnr-ecp5, Vivado, Quartus, and Libero**. |
 | **Board Shells** | **Native Vendor Tcl / Minimal Verilog** *(LiteX optional for pure-FPGA Ethernet/DDR3 only)* | Vivado Tcl Block Designs for Zynq-7020 (AntSDR/PYNQ-Z2), Quartus/Qsys Tcl for Cyclone V (DE0-Nano-SoC/bladeRF), and a minimal ~40-line Verilog shell for the ECP5 CI canary. LiteX is **not** used on Zynq/Cyclone V SoC or CI canary targets to avoid driver/shell friction. |
 | **HDL / RTL Generation** | **SpinalHDL (Scala)** *(selected)* | Computes quarter-wave twiddle ROMs and the offline **2-slot-bucket static Cuckoo Hash ROM** (`2 × 2048 × 54-bit`) or 1-bit Soft-Chase ROM behind a selectable `CrcCorrector` trait; provides compile-time width/CDC checks and `Stream`/`Flow` pipelining; emits **clean, hierarchical Verilog-2005**. |
 | **Verification & Golden Reference** | **SpinalSim** + **Python (`cocotb` + `pytest` + NumPy)** + **C++ Verilator Harness** | 3-tier verification comparing fixed-point RTL against pinned Rust `more1090` + `more1090-simulator` outputs. |
@@ -48,7 +48,7 @@ flowchart TB
 
 ## 3. SpinalHDL Cross-Vendor Synthesis & Portability Rules
 
-Follow these concrete SpinalHDL idioms in `hw/spinal/` so Vivado, Quartus, Yosys/`nextpnr-ecp5`, and Libero all infer identical native BRAM and DSP primitives:
+Follow these concrete SpinalHDL idioms in `fpga/core/` so Vivado, Quartus, Yosys/`nextpnr-ecp5`, and Libero all infer identical native BRAM and DSP primitives:
 
 ### 3.1 `SpinalConfig` & Portable Reset Strategy
 - **Synchronous Control Reset + Reset-Free Datapaths:** Xilinx DSP48E1 internal A/B/M/P registers only support synchronous reset, Cyclone V DSPs only support async clear, and Yosys ECP5 `MULT18X18D` often fails to pack registers carrying *any* reset. Therefore:
@@ -91,7 +91,7 @@ Follow these concrete SpinalHDL idioms in `hw/spinal/` so Vivado, Quartus, Yosys
 - **Strictly `≤18`-Bit Signed Multiplier Operands:** Xilinx DSP48E1 (`25×18`) masks 19-bit operands, whereas **ECP5 `MULT18X18D`, Cyclone IV/V, and PolarFire split 19-bit multiplies across 2 DSP slices**.
   - Use **standard 4-multiplier complex multiplies** (avoid Gauss 3-mult pre-add 19-bit growth) wrapped in audited leaf components (`DspMul18`, `DspMac18`, `ComplexMul18`) with `require(a.getWidth <= 18 && b.getWidth <= 18)`.
   - Use `AFix` at stage boundaries for scaling clarity, but drop to explicit `SInt(<=18 bits)` inside DSP leaf components. **Never place `.rounded(ROUNDTOEVEN)` or `.sat(...)` combinatorially between multiply and accumulate** — inject constant half-LSB rounding bias into the DSP post-adder (`pReg := mReg + bias`) and perform tie-breaking/saturation in a separate `RegNext` stage *after* `pReg`.
-- **Avoid Vendor DSP IP Wizards:** Implement the 128-pt Radix-2² SDF FFT, quarter-wave LUT NCO, and FIFOs directly in `hw/spinal/` for bit-exact equivalence across vendors.
+- **Avoid Vendor DSP IP Wizards:** Implement the 128-pt Radix-2² SDF FFT, quarter-wave LUT NCO, and FIFOs directly in `fpga/core/` for bit-exact equivalence across vendors.
 
 ---
 
@@ -135,7 +135,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Tier 1 — Micro-Unit Tests** | **SpinalSim (Scala + Verilator)** via `./millw adsb.test` | Per-commit (<30 s): exhaustive check of all 6,328 Cuckoo ROM syndromes + 100k negatives; 128-pt SDF FFT tone/impulse; 8-bank rotator; ring-buffer stale guard; Manchester MF; AXI-Stream handshakes. |
 | **Tier 2 — Directed System Tests** | **Python `cocotb` + `pytest-xdist` + Verilator** | Every PR (1–2 min): single/multi-packet decode, ±1 MHz carrier sweep, **12-bit ADC quantization + `-3 dBFS` near-far clipping + `+500 kHz` LO offset + Mode-A/C/DME interference**, 2-packet collisions, backpressure recovery. **Never wake Python every `aclk`:** step `s_axis_iq` via `ClockCycles(aclk, CLK_DIV)` and monitor output via `RisingEdge(dut.m_axis_frame_tvalid)`; compile with `--x-initial unique --x-assign unique` and keep FST tracing off unless debugging. |
-| **Tier 3 — Monte Carlo & Multi-Second SigMF** | **Dedicated Non-Tracing `-O3` C++ Verilator Harness** (`sim/verilator_harness/`, invoked from `pytest`) | Merge-to-`main` / Nightly: omits `--trace` completely (+15–25% faster than runtime-disabled tracing), runs at `CLK_DIV=16` (128 MHz mode), chunks multi-second SigMF captures across CPU cores, and outputs `frames.jsonl` + `stats.json` (plus separate `-fst` debug binary for windowed dumps). |
+| **Tier 3 — Monte Carlo & Multi-Second SigMF** | **Dedicated Non-Tracing `-O3` C++ Verilator Harness** (`tests/verilator/`, invoked from `pytest`) | Merge-to-`main` / Nightly: omits `--trace` completely (+15–25% faster than runtime-disabled tracing), runs at `CLK_DIV=16` (128 MHz mode), chunks multi-second SigMF captures across CPU cores, and outputs `frames.jsonl` + `stats.json` (plus separate `-fst` debug binary for windowed dumps). |
 
 ### 5.3 Quantitative Pass/Fail Criteria vs. Pinned Rust `more1090`
 
@@ -151,7 +151,7 @@ flowchart LR
 ### 5.4 Containerized 3-Tier CI Pipeline
 
 - **Pinned CI Image (`ghcr.io/<org>/adsb-fpga-ci`):** JDK 21 + pre-warmed Coursier/`mill` cache, pinned **OSS CAD Suite** (`yosys`, `nextpnr-ecp5`, `ecppack`, `verilator`), Python 3.12 (`cocotb`, `pytest`, `pytest-xdist`, `numpy`, `scipy`, `sigmf`, `fusesoc`, `edalize`), and pre-compiled pinned Rust `more1090` + `more1090-simulator`.
-- **PR Gate (~3–5 min):** `./millw adsb.test` → FuseSoC/SpinalHDL emit → `verilator --lint-only -Wall --Werror-WIDTH --Werror-LATCH --Werror-UNDRIVEN --Werror-UNUSEDSIGNAL` → `pytest -n auto sim/tests/directed` → **ECP5 Canary (`LFE5U-85F-6BG381C` via Yosys + `nextpnr-ecp5`)** parsing `stat -json` & timing log to **fail immediately** if `DP16KD` (EBR18) or `MULT18X18D` counts deviate (catching ROM/DSP inference regressions), `LUT4 > 40,000`, or **`fmax < 128 MHz`**.
+- **PR Gate (~3–5 min):** `./millw adsb.test` → FuseSoC/SpinalHDL emit → `verilator --lint-only -Wall --Werror-WIDTH --Werror-LATCH --Werror-UNDRIVEN --Werror-UNUSEDSIGNAL` → `pytest -n auto tests/directed` → **ECP5 Canary (`LFE5U-85F-6BG381C` via Yosys + `nextpnr-ecp5`)** parsing `stat -json` & timing log to **fail immediately** if `DP16KD` (EBR18) or `MULT18X18D` counts deviate (catching ROM/DSP inference regressions), `LUT4 > 40,000`, or **`fmax < 128 MHz`**.
 - **Merge-to-`main` (~10–20 min):** Non-tracing `-O3` C++ Verilator harness → full fixed-$C/N_0$ Monte Carlo sweep + 1 s AWGN + 2-packet collisions vs. `more1090` → publish sensitivity curve & resource trend artifacts.
 - **Nightly / Release:** Chunked multi-second SigMF regression + publish versioned `adsb_core_rtl_<gitsha>.tar.gz` (`AdsbRxCore.v` + `*.hex` + standalone `.core` + SHA256) for offline Vivado/Quartus lab workstations.
 
@@ -193,7 +193,7 @@ ads-b_project/
 
 ## 7. Suggested Bring-Up Sequence
 
-1. **Build Golden Reference & Fixed-Point Model:** Run `more1090-simulator` + `more1090` to generate fixed-$C/N_0$, collision, 12-bit clipped, and Mode-A/C/DME SigMF datasets; validate the bit-accurate Python fixed-point model (`sim/golden_model/`) within $\le 0.15\text{ dB}$ of floating-point `more1090`.
-2. **Implement & Verify Core in SpinalHDL:** Build `hw/spinal/` stage-by-stage with SpinalSim micro-unit tests and `cocotb` + Verilator system tests against the pass/fail thresholds in §5.3.
+1. **Build Golden Reference & Fixed-Point Model:** Run `more1090-simulator` + `more1090` to generate fixed-$C/N_0$, collision, 12-bit clipped, and Mode-A/C/DME SigMF datasets; validate the bit-accurate Python fixed-point model (`sw/golden_model/`) within $\le 0.15\text{ dB}$ of floating-point `more1090`.
+2. **Implement & Verify Core in SpinalHDL:** Build `fpga/core/` stage-by-stage with SpinalSim micro-unit tests and `cocotb` + Verilator system tests against the pass/fail thresholds in §5.3.
 3. **Lock In CI Portability Canary Early:** Wire FuseSoC + `spinal_gen.py` → Yosys + `nextpnr-ecp5` (`LFE5U-85F-6`, 128 MHz) with automated `DP16KD` / `MULT18X18D` assertions.
-4. **Deploy to Target Hardware Shells:** Drop the verified Verilog + `.hex` outputs into Vivado (`AntSDR E200` / `PYNQ-Z2`) and Quartus (`DE0-Nano-SoC` / `bladeRF`) without touching `hw/spinal/core/`.
+4. **Deploy to Target Hardware Shells:** Drop the verified Verilog + `.hex` outputs into Vivado (`AntSDR E200` / `PYNQ-Z2`) and Quartus (`DE0-Nano-SoC` / `bladeRF`) without touching `fpga/core/core/`.

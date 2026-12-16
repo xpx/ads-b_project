@@ -1,6 +1,6 @@
 # bladeRF 1.0 x115 Host CLI Reference (`adsb-bladerf`)
 
-Complete usage guide for `host/bladerf_adsb/cli.py` — the host runtime, live RF receiver, simultaneous post-DDC IQ tap / SigMF recorder, diagnostic plotter, Mode 2 HIL tester, and Mode-S Beast/AVR server for the Nuand bladeRF 1.0 x115 (`EP4CE115F23C8`).
+Complete usage guide for `sw/bladerf_adsb/cli.py` — the host runtime, live RF receiver, simultaneous post-DDC IQ tap / SigMF recorder, diagnostic plotter, Mode 2 HIL tester, and Mode-S Beast/AVR server for the Nuand bladeRF 1.0 x115 (`EP4CE115F23C8`).
 
 ---
 
@@ -8,7 +8,7 @@ Complete usage guide for `host/bladerf_adsb/cli.py` — the host runtime, live R
 
 End-to-end commands to bring up the live 1090 MHz RF receiver with CSV logging, Beast TCP (`:30005`), live control socket (`:30099`), and the `adsb-tar1090` web map (`http://localhost:8080`).
 
-> **Auto-loading FPGA bitstream:** `adsb-bladerf` bundles the hardware-verified `adsb_more1090x115` bitstream (`host/bladerf_adsb/bitstreams/adsb_more1090x115.rbf.gz`) and automatically loads it on startup if the bladeRF FPGA is unconfigured (e.g. after power-cycle / USB reconnect) or running a different image. If our ADS-B bitstream is already loaded and PLL-locked, startup skips reprogramming.
+> **Auto-loading FPGA bitstream:** `adsb-bladerf` bundles the hardware-verified `adsb_more1090x115` bitstream (`sw/bladerf_adsb/bitstreams/adsb_more1090x115.rbf.gz`) and automatically loads it on startup if the bladeRF FPGA is unconfigured (e.g. after power-cycle / USB reconnect) or running a different image. If our ADS-B bitstream is already loaded and PLL-locked, startup skips reprogramming.
 
 1. **Activate the virtual environment** (run `uv sync` once so `adsb-bladerf` is installed in `.venv/bin/`):
    ```bash
@@ -54,7 +54,7 @@ Activate the project virtual environment (after a one-time `uv sync`) to use `ad
 source .venv/bin/activate
 adsb-bladerf <subcommand> [options]
 # or without re-syncing entry points:
-python -m host.bladerf_adsb.cli <subcommand> [options]
+python -m sw.bladerf_adsb.cli <subcommand> [options]
 ```
 
 **Global option (before `<subcommand>`):**
@@ -65,7 +65,7 @@ When the FPGA needs programming (unconfigured, mismatched `SHELL_ID`/`CORE_BUILD
 1. Explicit `--bitstream <path>` CLI argument
 2. `ADSB_BLADERF_BITSTREAM` environment variable
 3. Local Quartus build output `build/bladerf_x115/out/adsb_more1090x115.rbf` (if present)
-4. Bundled package bitstream `host/bladerf_adsb/bitstreams/adsb_more1090x115.rbf.gz`
+4. Bundled package bitstream `sw/bladerf_adsb/bitstreams/adsb_more1090x115.rbf.gz`
 
 Pass `--no-auto-load` to disable automatic FPGA programming on startup, or `--reload-fpga` to force a fresh load.
 
@@ -184,7 +184,7 @@ adsb-bladerf ctl csr read 0x00 0x18
 adsb-bladerf ctl csr write 0x01 0x10 32000000
 
 # Replay a SigMF recording live through the daemon, switch to raw IQ, or stop gracefully
-adsb-bladerf ctl sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta --disable-dc-notch
+adsb-bladerf ctl sigmf tests/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta --disable-dc-notch
 adsb-bladerf ctl raw
 adsb-bladerf ctl stop
 ```
@@ -227,17 +227,17 @@ Streams a local `8.000 Msps` (`ci16_le` or `cf32_le`) SigMF file over USB TX int
 
 ```bash
 # Score 20 s Madrid capture against precomputed golden JSONL
-adsb-bladerf sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
+adsb-bladerf sigmf tests/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
   --disable-dc-notch \
-  --compare-jsonl sim/datasets/madrid_1090/madrid_cuckoo_v1.jsonl \
+  --compare-jsonl tests/datasets/madrid_1090/madrid_cuckoo_v1.jsonl \
   --quiet
 
 # Full-duplex HIL + simultaneous IQ tap loopback verification
-adsb-bladerf sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
+adsb-bladerf sigmf tests/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
   --disable-dc-notch --max-seconds 1.0 --tap-mode continuous --record-sigmf /tmp/hil_tap --quiet
 
 # Continuous loop replay feeding readsb / tar1090 on :30005
-adsb-bladerf sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
+adsb-bladerf sigmf tests/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
   --disable-dc-notch --beast-listen 0.0.0.0:30005 --wait-beast --loop --quiet
 ```
 
@@ -299,9 +299,9 @@ utc_iso,unix_s,seq,df,icao,err_bits,icao_hit,shift_ambig,iq_ovf,trig_ovf,cn0_dbh
 - `freq_hz`: Carrier frequency offset from nominal `1,090.0 MHz` (`Q1.31` cycles/sample × `8 MHz`).
 - `payload`: 28-character lowercase hex 112-bit Extended Squitter payload.
 
-**Coverage Plot from CSV Logs (`host/bladerf_adsb/plot_coverage.py`):**
+**Coverage Plot from CSV Logs (`sw/bladerf_adsb/plot_coverage.py`):**
 ```bash
-python -m host.bladerf_adsb.plot_coverage logs/*.csv --out logs/rf_adsb_all_range_alt.png
+python -m sw.bladerf_adsb.plot_coverage logs/*.csv --out logs/rf_adsb_all_range_alt.png
 # Optional overrides: --rx-lat 57.0086 --rx-lon 9.9350 --sector-deg 1
 ```
 

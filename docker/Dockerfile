@@ -60,7 +60,7 @@ RUN verilator --version | grep -Eq 'Verilator [5-9]\.' && \
 
 # 4. Pre-warm ./millw launcher + Coursier cache (Scala 2.13.15 + SpinalHDL 1.15.1 + ScalaTest)
 WORKDIR /tmp/mill-warm
-COPY hw/spinal/build.mill hw/spinal/.mill-version hw/spinal/millw ./
+COPY fpga/core/build.mill fpga/core/.mill-version fpga/core/millw ./
 RUN mkdir -p dsp core test /opt/cache/coursier /opt/cache/mill && \
     chmod +x ./millw && \
     ./millw --no-server adsb.compileClasspath && \

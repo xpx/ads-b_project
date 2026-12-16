@@ -1,0 +1,42 @@
+CAPI=2:
+name: adsb:boards:bladerf_x115:0.1.0
+description: Nuand bladeRF 1.0 x115 (Cyclone IV E EP4CE115F23C8) ADS-B shell wrapping unmodified AdsbRxCore
+
+filesets:
+  rtl:
+    files:
+      - rtl/adsb_async_fifo.v
+      - rtl/adsb_hb_ddc2x.v
+      - rtl/adsb_csr_mailbox.v
+      - rtl/adsb_iq_tap.v
+      - rtl/adsb_frame_packetizer.v
+      - rtl/adsb_bladerf_x115_shell.v
+    file_type: verilogSource
+    depend:
+      - adsb:core:adsb_rx_core:0.1.0
+
+targets:
+  default:
+    description: Exportable bladeRF x115 shell + AdsbRxCore RTL bundle
+    filesets:
+      - rtl
+    toplevel: adsb_bladerf_x115_shell
+
+  lint:
+    description: Strict Verilator lint-only verification on bladeRF x115 shell and AdsbRxCore
+    filesets:
+      - rtl
+    toplevel: adsb_bladerf_x115_shell
+    default_tool: verilator
+    tools:
+      verilator:
+        mode: lint-only
+        verilator_options:
+          - -Wall
+          - --Werror-WIDTH
+          - --Werror-LATCH
+          - --Werror-UNDRIVEN
+          - --Werror-UNUSEDSIGNAL
+          - --Werror-IMPLICIT
+          - --Werror-PINMISSING
+          - --Werror-MULTIDRIVEN

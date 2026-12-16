@@ -119,7 +119,7 @@ Verified on physical **Nuand bladeRF 1.0 x115** (`board_name = bladerf1`, `seria
   - **Stage 2 (`csr_loopback`):** `4/4` alternating-pattern R/W checks matched across Bank `0x01` (`shell_hb_period`) and Bank `0x00` (`core_lo_offset_q1_31`) across the 80 MHz ↔ 128 MHz `expansion_gpio` mailbox.
   - **Stage 3 (`sigmf_hil`):** Streamed `49,152` samples (`fpga_sigmf_samples_delta = 49,152`, `0` drops, `0` CRC-32 errors); decoded **`3/3` synthetic DF17 bursts** (`0 Hz`, `+250 kHz`, `-300 kHz`) **bit-exact** vs Python `AdsbRxGoldenModel` (**`max_freq_err_hz = 0.0 Hz`**, **`max_toa_err_ns = 0.0 ns`**).
   - **Stage 4 (`raw_iq_passthrough`):** Mode 0 raw LMS6002D IQ block readback **`8,192 / 8,192` bytes** non-stalled.
-- **Full 20.0 s Real-World Madrid 1090 MHz Mode 2 HIL Replay (`--disable-dc-notch --compare-jsonl sim/datasets/madrid_1090/madrid_cuckoo_v1.jsonl`):**
+- **Full 20.0 s Real-World Madrid 1090 MHz Mode 2 HIL Replay (`--disable-dc-notch --compare-jsonl tests/datasets/madrid_1090/madrid_cuckoo_v1.jsonl`):**
   - **Streamed:** `160,022,528` samples (`611 MB`) continuously in **`21.02 s`** (real-time `8.000 Msps` @ `pace_div = 16`), **`83` heartbeats**, **`0` CRC-32 errors**.
   - **Decoded Frames:** **`2,619`** hardware frames vs `2,611` chunked Python golden (`+0.31%`) and `2,622` float ref (`-0.11%`).
   - **Parity vs `madrid_cuckoo_v1.jsonl`:** **`2,588` matched** (`99.12%` frame recall, `98.82%` frame precision, `98.73%` unique payload recall, `99.17%` unique payload precision).

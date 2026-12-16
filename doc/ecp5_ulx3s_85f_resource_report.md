@@ -33,8 +33,8 @@ Post-place-and-route metrics from `nextpnr_report.json`, `next.log`, `yosys.log`
 | **`$dlatch` (inferred latches)** | **0** | — | — | `== 0` | **PASS** |
 | **Unmapped `$mem*` / `$mul`** | **0 / 0** | — | — | `0 / 0` | **PASS** |
 
-> **Hard-Register Packing Note (`targets/ulx3s_85f/ecp5_pack_regs.py`):**
-> The ECP5-specific `--pre-pack` hook absorbs **1,832 fabric flip-flops** directly into hard block registers without modifying vendor-agnostic RTL (`hw/spinal/`):
+> **Hard-Register Packing Note (`fpga/boards/ulx3s_85f/ecp5_pack_regs.py`):**
+> The ECP5-specific `--pre-pack` hook absorbs **1,832 fabric flip-flops** directly into hard block registers without modifying vendor-agnostic RTL (`fpga/core/`):
 > - **97 / 180 `DP16KD` read ports** upgraded to `OUTREG` (absorbing **768 FFs**) — verified in `.config` (`OUTREG: 97`, `NOREG: 83`).
 > - **30 / 30 `MULT18X18D` DSP blocks** packed with `AB=28, P=30` hard registers (absorbing **1,064 FFs**).
 > - **High-fanout replication (`max_fanout=64`)** adds **228** localized clones (`LUT4`: 41 drivers / `+118` clones -> `13,768 + 118 = 13,886` logic LUTs; `TRELLIS_FF`: 65 drivers / `+110` clones -> `22,970 + 110 = 23,080` reported FFs).
@@ -108,7 +108,7 @@ Exact post-technology-mapping cell counts extracted from `adsb_boards_ulx3s_85f_
 
 ## 4. Static Timing Analysis (`LFE5U-85F-6BG381C`, `-6` Speed Grade)
 
-Pinned deterministic `nextpnr-ecp5` configuration in `targets/ulx3s_85f/adsb_ulx3s_85f.core`:
+Pinned deterministic `nextpnr-ecp5` configuration in `fpga/boards/ulx3s_85f/adsb_ulx3s_85f.core`:
 `--85k --package CABGA381 --speed 6 --freq 128 --router router2 --tmg-ripup --router2-alt-weights --placer-heap-timingweight 60 --placer-heap-critexp 3 --seed 13 --pre-pack ecp5_pack_regs.py`
 
 | Clock / Domain | Target Constraint | Achieved `fmax` / Max Delay | Setup Slack | Logic / Routing Split | Status |

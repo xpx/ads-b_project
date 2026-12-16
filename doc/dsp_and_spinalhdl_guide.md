@@ -59,7 +59,7 @@ flowchart LR
 
 ### 1.2 Control Flow, Backpressure & Safety Contracts
 
-The top-level component [`AdsbRxCore`](../hw/spinal/core/AdsbRxCore.scala) enforces strict handshaking boundaries between stages so that downstream congestion can never corrupt real-time sample capture:
+The top-level component [`AdsbRxCore`](../fpga/core/core/AdsbRxCore.scala) enforces strict handshaking boundaries between stages so that downstream congestion can never corrupt real-time sample capture:
 
 | Boundary | SpinalHDL Type / Signals | Backpressure? | Overflow / Stall Policy |
 | :--- | :--- | :---: | :--- |
@@ -113,8 +113,8 @@ sequenceDiagram
 
 #### Reset & Control-Plane Isolation
 
-- **Zero async resets inside `AdsbRxCore`:** The core uses a single synchronous active-low `aresetn` on the `128 MHz` `aclk` domain ([`AdsbSpinalConfig`](../hw/spinal/core/AdsbRxConfig.scala)).
-- **Per-stage reset fanout isolation:** [`AdsbRxCore.scala`](../hw/spinal/core/AdsbRxCore.scala) creates 7 dedicated registered reset domains (`stageCds(0..6)`) and 7 registered `softReset` buffers (`srStage0..srStage6`), each annotated with `.addAttribute("keep")` and marked `.setSynchronousWith(...)`. This breaks chip-wide high-fanout local-set/reset (`LSR`) trees that otherwise limit `Fmax` on ECP5 and Cyclone IV.
+- **Zero async resets inside `AdsbRxCore`:** The core uses a single synchronous active-low `aresetn` on the `128 MHz` `aclk` domain ([`AdsbSpinalConfig`](../fpga/core/core/AdsbRxConfig.scala)).
+- **Per-stage reset fanout isolation:** [`AdsbRxCore.scala`](../fpga/core/core/AdsbRxCore.scala) creates 7 dedicated registered reset domains (`stageCds(0..6)`) and 7 registered `softReset` buffers (`srStage0..srStage6`), each annotated with `.addAttribute("keep")` and marked `.setSynchronousWith(...)`. This breaks chip-wide high-fanout local-set/reset (`LSR`) trees that otherwise limit `Fmax` on ECP5 and Cyclone IV.
 - **AXI4-Lite CSR (`AdsbCsrSlave`):** Optional via `cfg.withAxilCsr` (`true` by default; tying AXI4-Lite valid inputs to `0` runs standalone with bit-exact `RuntimeCsr()` power-on defaults). Wide live status registers (`sampleCnt` 48-bit at `0x40`/`0x44`, `noiseFloorU36` 36-bit at `0x48`/`0x4C`) atomically latch their upper bits in `latchBoot` when the low 32-bit word is read. Sticky W1C overflow flags (`0x20`) are exported to Stage 6a and embedded in every output frame's `flags[15:0]`.
 
 ### 1.3 Timing & Resource Budget (`128 MHz` Universal Baseline)
@@ -139,16 +139,16 @@ At $f_s = 8\text{ Msps}$ (`125 ns`/sample) and `aclk = 128 MHz` (`16× f_s`):
 
 ## 2. Stage-by-Stage DSP Architecture
 
-Every datapath signal enforces two cross-vendor numerical invariants (verified bit-for-bit against `sim/golden_model/`):
+Every datapath signal enforces two cross-vendor numerical invariants (verified bit-for-bit against `sw/golden_model/`):
 1. **Symmetric signed saturation** to $[-(2^{B-1}-1), +(2^{B-1}-1)]$ (avoiding $-2^{B-1}$ so negation never overflows and clipped bursts never wrap around).
 2. **Convergent round-to-nearest-even (`roundConvergentShift`)** eliminating DC bias across cascaded FFT and filter stages.
 
-### Stage 0: Gated Digital DC Blocker ([`Stage0DcBlocker.scala`](../hw/spinal/core/Stage0DcBlocker.scala))
+### Stage 0: Gated Digital DC Blocker ([`Stage0DcBlocker.scala`](../fpga/core/core/Stage0DcBlocker.scala))
 - Removes residual Zero-IF LO leakage without distorting strong 0 Hz Mode-S bursts by updating its 32-bit I/Q integrators (`dcAccI`, `dcAccQ`) **only when the sample is quiet**: $|I| + |Q| < \text{dcGateThresh}$ (default `1024`).
 - Uses 13-entry constant LUTs (`halfLut`, `maskLut`, `accMaxLut`, `accMinLut`) indexed by clamped `dcAlphaShift` (`0..12`, default `12`) so changing the tracking time constant requires zero runtime variable-power computations.
 - Runs as a 6-state micro-pipelined FSM (`21.33 Msps` throughput at `128 MHz` = `2.67×` real-time headroom).
 
-### Stage 1: Continuous 896-Point Overlapped FFT ([`Stage1OverlappedFft.scala`](../hw/spinal/core/Stage1OverlappedFft.scala))
+### Stage 1: Continuous 896-Point Overlapped FFT ([`Stage1OverlappedFft.scala`](../fpga/core/core/Stage1OverlappedFft.scala))
 Computes a 2× zero-padded 896-point DFT ($1,792$ sub-bins, $\Delta f = 8\text{ MHz}/1792 = 4,464.29\text{ Hz}$) updated every 128 samples ($85.7\%$ overlap) by factoring the 7-hop sum into 14 zero-bubble passes through a single 128-point engine:
 
 $$X_{\text{ZP-1792}}[14q + p] = \sum_{b=0}^{6} W_{14}^{bp} \left( \sum_{n=0}^{127} x_{m-6+b}[n]\, W_{1792}^{np}\, W_{128}^{nq} \right), \quad p \in \{0..13\},\; q \in \{0..127\}$$
@@ -161,17 +161,17 @@ $$X_{\text{ZP-1792}}[14q + p] = \sum_{b=0}^{6} W_{14}^{bp} \left( \sum_{n=0}^{12
    - Pre-adders form `(a ± s_p c) >>> 1` with convergent rounding so multiplier inputs stay strictly `≤ 18` bits (preventing 19-bit 2× DSP splits).
    - 12 `DspMul18(18, 18)` slices compute all 6 paired taps, summed with delayed `taps(0)` in a 3-stage 39-bit binary adder tree, rounded/saturated from `Q5.16` (21b) to `Q4.14` (18b, `combineMagShift = 2`) for Stage 2.
 
-### Stage 2: Masked 1D Peak Detector, CW Spur Blanker, OS-CFAR & Parabolic Freq ([`Stage2PeakDetector.scala`](../hw/spinal/core/Stage2PeakDetector.scala))
+### Stage 2: Masked 1D Peak Detector, CW Spur Blanker, OS-CFAR & Parabolic Freq ([`Stage2PeakDetector.scala`](../fpga/core/core/Stage2PeakDetector.scala))
 - **Streaming $|X|^2$ & Zero Spectrum BRAM:** Two `DspMul18(18, 18)` slices compute exact 36-bit $P[k] = I^2 + Q^2$. Because Stage 1 emits bins monotonically `0..1791`, Stage 2 tracks the argmax triplet `(P[k-1], P[k], P[k+1])` with just 3 registers plus saved boundary bins `0`, `1`, and `1791` for circular wraparound.
 - **Mode-S Band Mask, DC Notch & Persistent CW Spur Blanker:** Restricts search to `±modesHalfBwBins` (default `±246` sub-bins ≈ `±1.1 MHz`) shifted by `loOffsetBin`, optionally notches `±dcNotchHalfBins`, and tracks per-bin slow background power in `spurMem` (`2048×18b` compressed as unsigned floating **`E6M12`**). On hop 1, `spurCodeD3` virtually seeds every bin with `packE6m12(hop0 noiseFloor)` — zero initialization stall cycles.
 - **0-DSP Burst-Immune OS-CFAR Noise Floor:** Accumulates a 74-bin half-octave histogram (`CLZ` + next-MSB bit) over the flat passband (`|bin| ≤ 672`) in distributed LUTRAM (`histMem`). At end-of-hop, `eohFsm` scans the 74 bins (clearing as it scans), interpolates the median via `FractionalRestoringDiv(16, 15)`, scales by $181/128 \approx 1/\ln 2$ via a 2-stage shift-add tree (0 DSPs), and updates a burst-gated leaky accumulator (frozen whenever `finBestP0 > preThreshU36` so ADS-B bursts never inflate $N_0$).
 - **3-Hop Temporal Peak & Bias-Corrected Parabolic Frequency:** Keeps a 3-hop history `(h0, h1, h2)` and triggers on `h1` when it exceeds `detThreshU36`, is a local time maximum (`h1.p0 >= h0.p0 && h1.p0 > h2.p0`), and meets `minPersistHops`. Raw $|X|^2$ parabolic offset $\hat{\delta} = (P_{k-1} - P_{k+1}) / (2(P_{k-1} - 2P_k + P_{k+1}))$ is computed with `FractionalRestoringDiv(37, 15)`, linearized through a 33-entry Q1.15 bias-correction LUT (`parabolicBiasLutQ15`, reducing residual frequency bias from ~350 Hz to `< 45 Hz`), and scaled exactly by `/7` (`IntegerRestoringDiv(26, 3)` + remainder lookup) into normalized frequency `freqNormQ1_31`.
 
-### Stage 3: Elastic IQ Ring Buffer & Safe Trigger FIFO ([`Stage3RingBuffer.scala`](../hw/spinal/core/Stage3RingBuffer.scala))
+### Stage 3: Elastic IQ Ring Buffer & Safe Trigger FIFO ([`Stage3RingBuffer.scala`](../fpga/core/core/Stage3RingBuffer.scala))
 - **64-Bit Packed Ring Buffer:** Pairs consecutive even/odd 32-bit I/Q samples into 64-bit words in `ringMem` (`8192×64b` for `16,384` samples = `2.05 ms`, cutting M10K/LSRAM waste vs. naive 32-bit packing). A free-running 48-bit `sampleCnt` increments strictly on accepted post-Stage-0 samples.
 - **Trigger FIFO & Overwrite Guards:** `trigMem` (`64×72b`) packs `{startLow20, freqNormQ1_31, log2NfQ8_8}`. Before dispatching, Stage 3 computes `age = (sampleCnt - startLow20) mod 2^20`, drops stale triggers (`age >= ringDepth - 256`), waits until all `1,160` samples are resident (`age >= 1161`), reconstructs the full 48-bit `startSampleCnt`, and watches `liveAgeReg >= ringDepth` throughout Stage 4 Pass 1/2 to assert `stage4Abort` if the ring ever wraps.
 
-### Stage 4: 2-Pass Coherent Mixer, CORDIC Phase Sync & Manchester MF ([`Stage4Demod.scala`](../hw/spinal/core/Stage4Demod.scala))
+### Stage 4: 2-Pass Coherent Mixer, CORDIC Phase Sync & Manchester MF ([`Stage4Demod.scala`](../fpga/core/core/Stage4Demod.scala))
 Reads `1,160` samples (`896` payload + `±128` timing uncertainty + `8` margin) twice through a **single shared** 28-bit DDS (`1024×18b` quarter-wave TDP ROM `nco_qwave.hex`, `0.03 Hz` step) and **single shared** 4-DSP `ComplexMul18`:
 - **Pass 1:** Mixes with $\phi_0 = 0$ (pre-biased by `+32768` so `phaseAcc[27:16]` is rounded with zero extra adder) and accumulates complex baseband energy strictly over the **centered 896 samples `[128..1023]`** into 28-bit `zRe`/`zIm`. Centering references the phase estimate to the payload midpoint, halving worst-case residual frequency-error loss.
 - **CORDIC `atan2`:** CLZ-normalizes `(zRe, zIm)` to 22-bit signed, pre-rotates into the right half-plane, and runs 16 shift-add iterations (0 DSPs) to extract $\hat{\theta}_{\text{mid}}$.
@@ -179,7 +179,7 @@ Reads `1,160` samples (`896` payload + `±128` timing uncertainty + `8` margin) 
   1. A 0-DSP **Manchester Matched Filter**: $m[n] = \sum_{k=0}^{3} r[n+k] - \sum_{k=4}^{7} r[n+k]$ (21-bit signed `mfM`) and 16-bit soft magnitude `mfLlr = satUnsigned(|m| >> 4, 16)`.
   2. A 0-DSP **running 896-sample carrier sum** $S_{dc}(\tau)$ using `rDelayMem` (`1024×18b`) to subtract $r[n - 896]$ as $r[n]$ enters.
 
-### Stage 5: Overlapped Sliding CRC-24, 2-Slot Cuckoo ROM & Validation ([`Stage5Decoder.scala`](../hw/spinal/core/Stage5Decoder.scala), [`CrcCorrector.scala`](../hw/spinal/core/CrcCorrector.scala))
+### Stage 5: Overlapped Sliding CRC-24, 2-Slot Cuckoo ROM & Validation ([`Stage5Decoder.scala`](../fpga/core/core/Stage5Decoder.scala), [`CrcCorrector.scala`](../fpga/core/core/CrcCorrector.scala))
 - **Overlapped 8-Phase Incremental Sliding CRC-24:** As Stage 4 Pass 2 streams `mfM[0..1152]`, Stage 5 stores `mfM` in `mMem` (`2048×21b`) and simultaneously updates 8 independent bit-clock phases (`idx mod 8`) stored in `phaseStateMem` (`8×159b` LUTRAM: `112b` shift reg + `24b` LFSR + `23b` running LLR sum):
   $$S(o+1) = \text{LFSR\_step}(S(o), b_{\text{in}}) \oplus \big(b_{\text{out}} \cdot (x^{112} \bmod G(x))\big)$$
   Over the final 256 alignments (`idx ∈ [889..1144]`, `tau ∈ [1..256]`), syndromes stream straight into the CRC corrector with zero wait time.
@@ -190,7 +190,7 @@ Reads `1,160` samples (`896` payload + `±128` timing uncertainty + `8` margin) 
   3. **112-Bit Coherent Correlation & Subsample TOA:** Computes $R(\tau) = \sum_{i=0}^{111} \hat{d}_i m[\tau + 8i]$ (pure add/sub, 0 multipliers) to rank candidates (`0-bit > 1-bit > 2-bit`, then highest $R(\tau)$). For the winner, evaluates $R(\tau - 1)$ and $R(\tau + 1)$ and runs `FractionalRestoringDiv(31, 16)` for parabolic subsample TOA (`UQ48.16`).
   4. **Duplicate Suppression & 0-DSP PWL $C/N_0$:** Checks an 8-entry circular table (`dupMem`) within `dupSuppressSamples` (`960` default), then computes $C/N_0$ in signed `Q8.8` dB-Hz via 16-segment piecewise-linear $\log_2(|S_{dc}|)$ (`mul9x8Lut`), exact binary-decomposed $10\log_{10}$ (`49321 = 2^15 + 2^14 + 2^7 + 2^5 + 2^3 + 1`), and compile-time calibration offset `cfg.cn0CalQ8_8`.
 
-### Stage 6a: Portable Frame Serializer ([`Stage6aFrameSerializer.scala`](../hw/spinal/core/Stage6aFrameSerializer.scala))
+### Stage 6a: Portable Frame Serializer ([`Stage6aFrameSerializer.scala`](../fpga/core/core/Stage6aFrameSerializer.scala))
 Packs every validated frame into an exact 8-beat × 32-bit (256-bit) AXI4-Stream packet (`payload[111:0]`, `flags[15:0]`, `toa_uq48_16[63:0]`, `freq_norm_q1_31[31:0]`, `cn0_dbhz_q8_8[15:0]`, `seq_num[15:0]`, with `tlast` on beat 7), buffered in a 32-frame (`256×33b`) `SdpBram` FIFO and drained through a 4-entry FWFT skid FIFO.
 
 ---
@@ -199,9 +199,9 @@ Packs every validated frame into an exact 8-beat × 32-bit (256-bit) AXI4-Stream
 
 ### 3.1 Build System & Reproducible Verilog-2005 Emission
 
-The SpinalHDL project lives in [`hw/spinal/`](../hw/spinal/) and is built with **Mill** (`Scala 2.13.15`, `SpinalHDL 1.15.1`, and `spinalhdl-idsl-plugin` in [`build.mill`](../hw/spinal/build.mill)).
+The SpinalHDL project lives in [`fpga/core/`](../fpga/core/) and is built with **Mill** (`Scala 2.13.15`, `SpinalHDL 1.15.1`, and `spinalhdl-idsl-plugin` in [`build.mill`](../fpga/core/build.mill)).
 
-[`AdsbSpinalConfig`](../hw/spinal/core/AdsbRxConfig.scala) standardizes code generation across every synthesis tool:
+[`AdsbSpinalConfig`](../fpga/core/core/AdsbRxConfig.scala) standardizes code generation across every synthesis tool:
 
 ```scala
 SpinalConfig(
@@ -222,7 +222,7 @@ SpinalConfig(
 ```
 
 Key design choices visible here:
-- `headerWithDate = false` + deterministic [`RomGenerator`](../hw/spinal/dsp/RomGenerator.scala) make [`AdsbRxCoreGen`](../hw/spinal/core/AdsbRxCore.scala) emit byte-for-byte reproducible `AdsbRxCore.v`, `.hex` tables, and a SHA-256 `manifest.json` matching the Python golden model (`sim/golden_model/export.py`).
+- `headerWithDate = false` + deterministic [`RomGenerator`](../fpga/core/dsp/RomGenerator.scala) make [`AdsbRxCoreGen`](../fpga/core/core/AdsbRxCore.scala) emit byte-for-byte reproducible `AdsbRxCore.v`, `.hex` tables, and a SHA-256 `manifest.json` matching the Python golden model (`sw/golden_model/export.py`).
 - `globalPrefix = "adsb_"` avoids module name collisions when embedded inside third-party vendor shells (such as the Nuand bladeRF top-level).
 - `resetKind = SYNC, resetActiveLevel = LOW` enforces the zero-async-reset policy globally.
 
@@ -231,7 +231,7 @@ Key design choices visible here:
 Instead of putting every register on a global reset tree (which bloats routing and blocks hard DSP/BRAM register packing), the codebase splits registers into **three explicit tiers**:
 
 1. **Sync-Reset Control & FSM Registers** (`RegInit(...)` in the stage's `stageCds(i)` domain): Only valid shift pipes, FSM state registers, FIFO pointers, counters, and CSR configuration registers receive synchronous reset.
-2. **`BOOT`-Domain Datapath Registers** (`new ClockingArea(bootCd)`): [`FixedPointOps.bootClockDomain`](../hw/spinal/dsp/FixedPointOps.scala) derives a clock domain on the same clock wire with `resetKind = BOOT`. Registers inside `bootArea` emit FPGA power-on `initial` values (`reg foo = 0;`) and **zero reset muxes**, keeping simulation deterministic while eliminating thousands of reset-net fanout endpoints:
+2. **`BOOT`-Domain Datapath Registers** (`new ClockingArea(bootCd)`): [`FixedPointOps.bootClockDomain`](../fpga/core/dsp/FixedPointOps.scala) derives a clock domain on the same clock wire with `resetKind = BOOT`. Registers inside `bootArea` emit FPGA power-on `initial` values (`reg foo = 0;`) and **zero reset muxes**, keeping simulation deterministic while eliminating thousands of reset-net fanout endpoints:
    ```scala
    def bootClockDomain(cd: ClockDomain): ClockDomain =
      ClockDomain(
@@ -240,20 +240,20 @@ Instead of putting every register on a global reset tree (which bloats routing a
        config = ClockDomainConfig(clockEdge = RISING, resetKind = BOOT),
      )
    ```
-3. **Strictly Reset-Free Hard-Block Registers** (`RegNext(x)` with **no** `init`): Used inside [`DspMul18`](../hw/spinal/dsp/DspLeaves.scala) (A/B/M pipeline regs), [`ComplexMul18`](../hw/spinal/dsp/DspLeaves.scala), [`SdpBram`](../hw/spinal/dsp/BramWrappers.scala) (`DO_REG`), and [`SdfBf2Stage`](../hw/spinal/core/Stage1OverlappedFft.scala) delay lines so Vivado, Quartus, Yosys/nextpnr-ecp5, and Synplify absorb them directly into hard DSP slices, BRAM output latches, and SRL/MLAB primitives.
+3. **Strictly Reset-Free Hard-Block Registers** (`RegNext(x)` with **no** `init`): Used inside [`DspMul18`](../fpga/core/dsp/DspLeaves.scala) (A/B/M pipeline regs), [`ComplexMul18`](../fpga/core/dsp/DspLeaves.scala), [`SdpBram`](../fpga/core/dsp/BramWrappers.scala) (`DO_REG`), and [`SdfBf2Stage`](../fpga/core/core/Stage1OverlappedFft.scala) delay lines so Vivado, Quartus, Yosys/nextpnr-ecp5, and Synplify absorb them directly into hard DSP slices, BRAM output latches, and SRL/MLAB primitives.
 
 ### 3.3 Functional Scala Metaprogramming & Compile-Time Invariants
 
 SpinalHDL lets the project use Scala's type system and functional constructs to enforce hardware constraints at elaboration time rather than discovering synthesis bugs later:
 
-- **Compile-time parameter guards:** [`AdsbRxConfig`](../hw/spinal/core/AdsbRxConfig.scala) validates power-of-2 depths (`require(isPow2(ringDepth) && ringDepth >= 4096)`) and computes `cn0CalQ8_8` once at elaboration time using `Math.log10` / `Math.rint`. [`DspMul18`](../hw/spinal/dsp/DspLeaves.scala) enforces `require(aWidth <= 18 && bWidth <= 18)` so no accidental 19-bit operand can ever silently split into two DSP blocks.
-- **Pure combinational helper builders:** [`FixedPointOps`](../hw/spinal/dsp/FixedPointOps.scala) defines stateless Scala functions that emit hardware graphs (`satSigned`, `roundConvergentShift`, recursive binary-tree `clzUInt`, `mul9x8Lut`, `log2ToDbQ8_8`), leaving callers in full control of where pipeline registers sit. For example, `satSigned` avoids carry chains completely by inspecting sign/upper bits with pure LUT logic (`posOvf = !x.msb && upper.orR`, `negOvf = x.msb && (!upper.andR || !lowBits.orR)`).
+- **Compile-time parameter guards:** [`AdsbRxConfig`](../fpga/core/core/AdsbRxConfig.scala) validates power-of-2 depths (`require(isPow2(ringDepth) && ringDepth >= 4096)`) and computes `cn0CalQ8_8` once at elaboration time using `Math.log10` / `Math.rint`. [`DspMul18`](../fpga/core/dsp/DspLeaves.scala) enforces `require(aWidth <= 18 && bWidth <= 18)` so no accidental 19-bit operand can ever silently split into two DSP blocks.
+- **Pure combinational helper builders:** [`FixedPointOps`](../fpga/core/dsp/FixedPointOps.scala) defines stateless Scala functions that emit hardware graphs (`satSigned`, `roundConvergentShift`, recursive binary-tree `clzUInt`, `mul9x8Lut`, `log2ToDbQ8_8`), leaving callers in full control of where pipeline registers sit. For example, `satSigned` avoids carry chains completely by inspecting sign/upper bits with pure LUT logic (`posOvf = !x.msb && upper.orR`, `negOvf = x.msb && (!upper.andR || !lowBits.orR)`).
 - **Zero-DSP constant decomposition:** Constants like $\sqrt{2}/2$ (`CsdMulInvSqrt2`), $181/128$ (Stage 2 median-to-mean), and $10/\log_2(10)$ (`49321` in `log2ToDbQ8_8` / Stage 5) are explicitly expanded into shift-add trees in Scala so synthesis tools never burn hard DSP blocks on low-rate or small-operand math.
-- **Compile-time polymorphism via Scala traits:** [`Stage5Decoder`](../hw/spinal/core/Stage5Decoder.scala) accepts a factory function `correctorFactory: AdsbRxConfig => CrcCorrector = c => new Cuckoo2SlotCorrector(c)` against [`trait CrcCorrector`](../hw/spinal/core/CrcCorrector.scala), allowing alternative CRC correctors (e.g., Soft Chase-2/3) to be swapped without modifying Stage 5's pipeline.
+- **Compile-time polymorphism via Scala traits:** [`Stage5Decoder`](../fpga/core/core/Stage5Decoder.scala) accepts a factory function `correctorFactory: AdsbRxConfig => CrcCorrector = c => new Cuckoo2SlotCorrector(c)` against [`trait CrcCorrector`](../fpga/core/core/CrcCorrector.scala), allowing alternative CRC correctors (e.g., Soft Chase-2/3) to be swapped without modifying Stage 5's pipeline.
 
 ### 3.4 Portable Memory & `$readmemh` BlackBox Pattern
 
-Memory inference is the #1 source of cross-vendor FPGA portability failures. [`BramWrappers.scala`](../hw/spinal/dsp/BramWrappers.scala) standardizes all memories into three clean templates:
+Memory inference is the #1 source of cross-vendor FPGA portability failures. [`BramWrappers.scala`](../fpga/core/dsp/BramWrappers.scala) standardizes all memories into three clean templates:
 
 1. **Generic Block RAM (`SdpBram[T <: Data]`):** Enforces power-of-2 depth, `readUnderWrite = dontCare` (required by Yosys/ECP5 and Quartus M9K/M10K), attaches all three vendor pragmas simultaneously, and places a reset-free `RegNext` on `rdRaw` to infer hard `DO_REG`:
    ```scala
@@ -265,7 +265,7 @@ Memory inference is the #1 source of cross-vendor FPGA portability failures. [`B
    io.rdData := RegNext(rdRaw) // 2-cycle total latency, hard DO_REG packing
    ```
 2. **Distributed LUTRAM / MLAB (`Mem` with `distributed` + `MLAB` attributes):** Used for small, wide, or single-cycle tables (`histMem`, `phaseStateMem`, `candQueueMem`, `dupMem`, and SDF `delay >= 32` shift lines) to eliminate massive flip-flop crossbars without spending full BRAM tiles.
-3. **Verilog `$readmemh` ROM `BlackBox` wrappers:** Rather than letting SpinalHDL emit tool-fragile `.bin` `$readmemb` files, static BRAM ROMs use tiny leaf Verilog modules ([`rom_sdp_hex.v`](../hw/spinal/dsp/verilog/rom_sdp_hex.v), [`rom_tdp_hex.v`](../hw/spinal/dsp/verilog/rom_tdp_hex.v), [`cuckoo_rom_bank.v`](../hw/spinal/dsp/verilog/cuckoo_rom_bank.v)) wrapped as SpinalHDL `BlackBox`es (`RomTdpHexBlackBox`, `CuckooRomBankBlackBox`). Small LUT ROMs (`sdfTwiddleRom`, `parabolicBiasLutQ15`, `cordicAtanU28`, `pwlLog2Lut`, `combineCoeffs`) are elaborated directly as Scala `Vec(...)` constant MUXes.
+3. **Verilog `$readmemh` ROM `BlackBox` wrappers:** Rather than letting SpinalHDL emit tool-fragile `.bin` `$readmemb` files, static BRAM ROMs use tiny leaf Verilog modules ([`rom_sdp_hex.v`](../fpga/core/dsp/verilog/rom_sdp_hex.v), [`rom_tdp_hex.v`](../fpga/core/dsp/verilog/rom_tdp_hex.v), [`cuckoo_rom_bank.v`](../fpga/core/dsp/verilog/cuckoo_rom_bank.v)) wrapped as SpinalHDL `BlackBox`es (`RomTdpHexBlackBox`, `CuckooRomBankBlackBox`). Small LUT ROMs (`sdfTwiddleRom`, `parabolicBiasLutQ15`, `cordicAtanU28`, `pwlLog2Lut`, `combineCoeffs`) are elaborated directly as Scala `Vec(...)` constant MUXes.
 
 ### 3.5 One-Hot `StateMachine` Idiom
 
@@ -289,7 +289,7 @@ val fsm = new StateMachine {
 
 ## 4. Pipelining Deep-Dive (`128 MHz` on 4-LUT Fabrics)
 
-Closing `128 MHz` (`7.8125 ns` period) on **4-LUT FPGAs** like Lattice ECP5 `-6` (`nextpnr-ecp5`) and Intel Cyclone IV E `-8` is significantly harder than on 6-LUT Xilinx 7-Series: a single 36-bit adder plus a 4-way mux or saturation check easily exceeds `8–10 ns`. Throughout `hw/spinal/`, the RTL is explicitly architected around **one carry chain (or one narrow LUT level) per clock cycle** and **zero combinational cones in front of hard BRAM/DPRAM pins**.
+Closing `128 MHz` (`7.8125 ns` period) on **4-LUT FPGAs** like Lattice ECP5 `-6` (`nextpnr-ecp5`) and Intel Cyclone IV E `-8` is significantly harder than on 6-LUT Xilinx 7-Series: a single 36-bit adder plus a 4-way mux or saturation check easily exceeds `8–10 ns`. Throughout `fpga/core/`, the RTL is explicitly architected around **one carry chain (or one narrow LUT level) per clock cycle** and **zero combinational cones in front of hard BRAM/DPRAM pins**.
 
 ### 4.1 Master Pipeline Latency & Alignment Map
 
@@ -297,17 +297,17 @@ Every streaming datapath in the core uses **explicit fixed-latency valid and met
 
 | Sub-Pipeline | File | Latency (cycles) | Alignment Mechanism |
 | :--- | :--- | :---: | :--- |
-| **Stage 0 DC Blocker** | [`Stage0DcBlocker.scala`](../hw/spinal/core/Stage0DcBlocker.scala) | 6 cyc/sample | 6-state micro-pipelined FSM (`state = 0..5`) |
-| **Stage 1 Ping-Pong Read** | [`Stage1OverlappedFft.scala`](../hw/spinal/core/Stage1OverlappedFft.scala) | 2 | `ppValD1..D2`, `ppMeta.{pD1..D2, nZeroD1..D2}` |
-| **Stage 1 Pre-Twiddle + Mix** | [`Stage1OverlappedFft.scala`](../hw/spinal/core/Stage1OverlappedFft.scala) | 11 | `ptValPipe(0..10)`, `ptIqD1..D6`, `ptAddrBoot.quadD4..D7` |
-| **Stage 1 128-pt SDF FFT** | [`Stage1OverlappedFft.scala`](../hw/spinal/core/Stage1OverlappedFft.scala) | 159 | Per-BF `outValPipe(delay+2)`, `vW128/vW32/vW8Pipe` (6 cyc each) |
-| **Stage 1 7-Tap Combiner** | [`Stage1OverlappedFft.scala`](../hw/spinal/core/Stage1OverlappedFft.scala) | 15 | `combValPipe(0..14)`, `kPipe(0..14)`, `wsPipe(0..14)`, `z0D4` |
-| **Stage 2 Streaming Capture** | [`Stage2PeakDetector.scala`](../hw/spinal/core/Stage2PeakDetector.scala) | 5 (+7 spur wb) | `vD1..vD5`, `kD1..kD5`, `spurWrEnD4..D12` |
-| **Stage 3 Ring Read / Trig Peek** | [`Stage3RingBuffer.scala`](../hw/spinal/core/Stage3RingBuffer.scala) | 2 (ring) / 7 (peek) | `rdOddD2` aligned with `ringMem`; `peekState(0..6)` |
-| **Stage 4 Ring → NCO → Mixer** | [`Stage4Demod.scala`](../hw/spinal/core/Stage4Demod.scala) | 9 (+3 MF) | `pipeVal(0..8)`, `pipeP2.{p2, idx}(0..8)`, `iqD3..D4` |
-| **Stage 5 Streaming Front-End** | [`Stage5Decoder.scala`](../hw/spinal/core/Stage5Decoder.scala) | 6 (stream) + 9 (CRC) | `sValD1..D6`, `corrValPipe(0..8)`, `c*Pipe(0..5)`, `p2DonePipe(0..16)` |
-| **Stage 5 Cuckoo Corrector** | [`CrcCorrector.scala`](../hw/spinal/core/CrcCorrector.scala) | 5 | `enReg`, `meta.{t0D1..D3, t1D1..D3, nzD1..D3}`, `matchReg`, `outReg` |
-| **Stage 6a Frame Egress** | [`Stage6aFrameSerializer.scala`](../hw/spinal/core/Stage6aFrameSerializer.scala) | 2 (BRAM) + skid | `rdPipe1..2` + `skidCount + inFlight < 4` FWFT skid |
+| **Stage 0 DC Blocker** | [`Stage0DcBlocker.scala`](../fpga/core/core/Stage0DcBlocker.scala) | 6 cyc/sample | 6-state micro-pipelined FSM (`state = 0..5`) |
+| **Stage 1 Ping-Pong Read** | [`Stage1OverlappedFft.scala`](../fpga/core/core/Stage1OverlappedFft.scala) | 2 | `ppValD1..D2`, `ppMeta.{pD1..D2, nZeroD1..D2}` |
+| **Stage 1 Pre-Twiddle + Mix** | [`Stage1OverlappedFft.scala`](../fpga/core/core/Stage1OverlappedFft.scala) | 11 | `ptValPipe(0..10)`, `ptIqD1..D6`, `ptAddrBoot.quadD4..D7` |
+| **Stage 1 128-pt SDF FFT** | [`Stage1OverlappedFft.scala`](../fpga/core/core/Stage1OverlappedFft.scala) | 159 | Per-BF `outValPipe(delay+2)`, `vW128/vW32/vW8Pipe` (6 cyc each) |
+| **Stage 1 7-Tap Combiner** | [`Stage1OverlappedFft.scala`](../fpga/core/core/Stage1OverlappedFft.scala) | 15 | `combValPipe(0..14)`, `kPipe(0..14)`, `wsPipe(0..14)`, `z0D4` |
+| **Stage 2 Streaming Capture** | [`Stage2PeakDetector.scala`](../fpga/core/core/Stage2PeakDetector.scala) | 5 (+7 spur wb) | `vD1..vD5`, `kD1..kD5`, `spurWrEnD4..D12` |
+| **Stage 3 Ring Read / Trig Peek** | [`Stage3RingBuffer.scala`](../fpga/core/core/Stage3RingBuffer.scala) | 2 (ring) / 7 (peek) | `rdOddD2` aligned with `ringMem`; `peekState(0..6)` |
+| **Stage 4 Ring → NCO → Mixer** | [`Stage4Demod.scala`](../fpga/core/core/Stage4Demod.scala) | 9 (+3 MF) | `pipeVal(0..8)`, `pipeP2.{p2, idx}(0..8)`, `iqD3..D4` |
+| **Stage 5 Streaming Front-End** | [`Stage5Decoder.scala`](../fpga/core/core/Stage5Decoder.scala) | 6 (stream) + 9 (CRC) | `sValD1..D6`, `corrValPipe(0..8)`, `c*Pipe(0..5)`, `p2DonePipe(0..16)` |
+| **Stage 5 Cuckoo Corrector** | [`CrcCorrector.scala`](../fpga/core/core/CrcCorrector.scala) | 5 | `enReg`, `meta.{t0D1..D3, t1D1..D3, nzD1..D3}`, `matchReg`, `outReg` |
+| **Stage 6a Frame Egress** | [`Stage6aFrameSerializer.scala`](../fpga/core/core/Stage6aFrameSerializer.scala) | 2 (BRAM) + skid | `rdPipe1..2` + `skidCount + inFlight < 4` FWFT skid |
 
 ```mermaid
 flowchart LR
@@ -328,7 +328,7 @@ flowchart LR
 ### 4.2 Technique 1: Hard-Block Pipeline Absorption & Direct-Registered Memory Ports
 
 #### `DspMul18` (2 cyc) and `ComplexMul18` (5 cyc)
-In [`DspLeaves.scala`](../hw/spinal/dsp/DspLeaves.scala), `DspMul18` inserts reset-free input (`aReg`, `bReg`) and product (`mReg`) registers so every vendor maps the entire block into a single hard DSP slice. `ComplexMul18` then splits the post-processing into **three single-operation pipeline stages** instead of one deep combinational cone:
+In [`DspLeaves.scala`](../fpga/core/dsp/DspLeaves.scala), `DspMul18` inserts reset-free input (`aReg`, `bReg`) and product (`mReg`) registers so every vendor maps the entire block into a single hard DSP slice. `ComplexMul18` then splits the post-processing into **three single-operation pipeline stages** instead of one deep combinational cone:
 
 - **Cycles 1–2:** 4× `DspMul18` (A/B regs → M product regs).
 - **Cycle 3 (`reRawReg`, `imRawReg`):** Pure 2-input post-adder (`RR - II`, `RI + IR`).
@@ -347,10 +347,10 @@ Across all stages, comments note critical paths cut from `8–11 ns` down to `~3
 
 Standard pipelining is easy on feedforward paths; the hardest parts of a streaming DSP core are **stateful feedback loops** and **read-modify-write (RMW) memories**. Four distinct solutions appear in this codebase:
 
-1. **Retimed SDF Butterfly `1 + (delay - 1)` Loop Split ([`Stage1OverlappedFft.scala`](../hw/spinal/core/Stage1OverlappedFft.scala#L98-L168)):**
+1. **Retimed SDF Butterfly `1 + (delay - 1)` Loop Split ([`Stage1OverlappedFft.scala`](../fpga/core/core/Stage1OverlappedFft.scala#L98-L168)):**
    A naive Radix-2 SDF butterfly computes `diff = srOut - in`, then runs convergent `÷2` rounding (`+1` carry chain), then writes into a `delay`-element shift register — putting **two serial 19-bit carry chains** in one cycle. For `delay >= 2`, `SdfBf2Stage` retimes the loop by registering the raw 19-bit `sumRaw`/`difRaw` on Cycle 0, then running `postScale` on Cycle 1 into a shortened **`delay - 1`** shift register. Total feedback latency remains **exactly `delay` cycles**, while each cycle has only one carry chain. For `delay >= 32`, a **parallel `rdPtr` initialized to `2`** increments alongside `ptr` (`0`), eliminating the `ptr + 1` address adder ahead of the circular LUTRAM! (For `delay == 1` with `scaleDiv2`, `useRetimedBf1` stores raw 19-bit `difRaw` and pushes `postScale` into the trailing output stage.)
 
-2. **2-Stage Write Forwarding with Parallel `+1` on OS-CFAR Histogram ([`Stage2PeakDetector.scala`](../hw/spinal/core/Stage2PeakDetector.scala#L269-L292)):**
+2. **2-Stage Write Forwarding with Parallel `+1` on OS-CFAR Histogram ([`Stage2PeakDetector.scala`](../fpga/core/core/Stage2PeakDetector.scala#L269-L292)):**
    `histMem` updates 1 bin every clock cycle during the 1,792-bin stream, but its read is synchronous (`readSync`) and its write port is registered (`wr1Addr`/`wr1Data`), creating a **2-cycle Read-After-Write (RAW) window** when consecutive FFT bins land in the same half-octave power bucket. Stage 2 resolves this cleanly with two forwarding comparators (`histFwd1`, `histFwd2`) and computes `+1` **in parallel** with the forwarding muxes:
    ```scala
    val histFwd1    = histWr1En && (histArea.wr1Addr === spurPipeBoot.pBucketD7)
@@ -361,10 +361,10 @@ Standard pipelining is easy on feedforward paths; the hardest parts of a streami
    )
    ```
 
-3. **2-Cycle Lookahead Memory Scheduling ([`Stage4Demod.scala`](../hw/spinal/core/Stage4Demod.scala#L206-L213)):**
+3. **2-Cycle Lookahead Memory Scheduling ([`Stage4Demod.scala`](../fpga/core/core/Stage4Demod.scala#L206-L213)):**
    To subtract $r[n - 896]$ from the running $S_{dc}$ accumulator on the exact cycle `mixValid` (`pipeVal(8)`) produces $r[n]$, Stage 4 taps the pipeline **2 stages earlier** (`pipeVal(6)`, `pipeP2.idx(6)`) to issue `rDelayMem.rdEn` and `rdAddr = idx - 896`. Because `SdpBram` has 2-cycle latency, `rDelayMem.rdData` arrives aligned with `mixer.io.res.re` at `pipeVal(8)` with zero stall cycles.
 
-4. **Phase-Interleaved Zero-RAW Pre-Read ([`Stage5Decoder.scala`](../hw/spinal/core/Stage5Decoder.scala#L246-L282)):**
+4. **Phase-Interleaved Zero-RAW Pre-Read ([`Stage5Decoder.scala`](../fpga/core/core/Stage5Decoder.scala#L246-L282)):**
    Because Stage 4 streams consecutive samples `idx = 0, 1, 2, ...` and each CRC phase is `ph = idx mod 8`, the **same phase is never accessed more than once every 8 clock cycles**. Stage 5 exploits this structural invariant by pre-reading `phaseStateMem` at Cycle 5 (`idxD5`), computing the new 159-bit word at Cycle 6 (`idxD6`), and writing it back via a registered write port (`phaseWrBoot`) on Cycle 7 — completely eliminating RAW hazards without forwarding muxes.
 
 ### 4.4 Technique 3: Breaking Wide Arithmetic Into One-Carry-Chain-Per-Cycle Stages
@@ -373,10 +373,10 @@ Standard pipelining is easy on feedforward paths; the hardest parts of a streami
   - Stage 0: `coarseAccShift` / `coarseAlphaShift` (4-bit steps, 1 LUT level) → `fineShift29` / `fineShift33` (0..3-bit steps, 1 LUT level).
   - Stage 2 (`spurCodeD12` & `seedCodeE6m12`): 8-bit-step coarse slice (`exp(4 downto 3)`) → 0..7-bit fine shift (`exp(2 downto 0)`).
   - Stage 4 (CORDIC normalization `sCordicInit2b1`/`2b2`): 4-bit coarse shift → 0..3-bit fine shift.
-- **2-Stage Zero-Adder 36-Bit CLZ ([`FixedPointOps.scala`](../hw/spinal/dsp/FixedPointOps.scala#L112-L156)):** `clz36Stage1` computes local 8-bit CLZs and a 5-bit `any` mask across 5 byte-aligned chunks (2 LUT levels); `clz36Stage2` priority-concatenates the 3-bit chunk index with the winning local CLZ (2 LUT levels, zero adders).
-- **2-Stage 4:1 → 2:1 Cyclic Barrel Rotator ([`Stage1OverlappedFft.scala`](../hw/spinal/core/Stage1OverlappedFft.scala#L715-L726)):** Splits the cross-BRAM 8-to-7 bank rotator into `tapsLo`/`tapsHi` (4:1 mux on `sel(1:0)`) followed by a registered 2:1 mux on `sel(2)`.
-- **3-Stage Pure 2-Input Binary Adder Tree ([`Stage1OverlappedFft.scala`](../hw/spinal/core/Stage1OverlappedFft.scala#L798-L815)):** Sums the 6 paired combiner products plus `z0` using strictly 2-input adders per stage (`accReA/B/C` → `accReAB/CZ` → `accReReg`), followed by 4 separate round/saturate stages (`rndRe24` → `combRe21` → `magRndRe` → `magRe18`).
-- **2-Cycle/Bit Iterative Dividers & CORDIC:** [`FractionalRestoringDiv`](../hw/spinal/dsp/FixedPointOps.scala#L236-L314) splits each restoring division bit into `SUB` (`trial - den` registered in `diffReg`) and `COMMIT` (sign-select `remReg`/`quotReg`), closing 37-bit division at `128+ MHz`. Stage 4's CORDIC similarly splits each of its 16 iterations into `sCordicShift` (register `x >> i`, `y >> i`, `atan(i)`) and `sCordicAdd` (add/sub update).
+- **2-Stage Zero-Adder 36-Bit CLZ ([`FixedPointOps.scala`](../fpga/core/dsp/FixedPointOps.scala#L112-L156)):** `clz36Stage1` computes local 8-bit CLZs and a 5-bit `any` mask across 5 byte-aligned chunks (2 LUT levels); `clz36Stage2` priority-concatenates the 3-bit chunk index with the winning local CLZ (2 LUT levels, zero adders).
+- **2-Stage 4:1 → 2:1 Cyclic Barrel Rotator ([`Stage1OverlappedFft.scala`](../fpga/core/core/Stage1OverlappedFft.scala#L715-L726)):** Splits the cross-BRAM 8-to-7 bank rotator into `tapsLo`/`tapsHi` (4:1 mux on `sel(1:0)`) followed by a registered 2:1 mux on `sel(2)`.
+- **3-Stage Pure 2-Input Binary Adder Tree ([`Stage1OverlappedFft.scala`](../fpga/core/core/Stage1OverlappedFft.scala#L798-L815)):** Sums the 6 paired combiner products plus `z0` using strictly 2-input adders per stage (`accReA/B/C` → `accReAB/CZ` → `accReReg`), followed by 4 separate round/saturate stages (`rndRe24` → `combRe21` → `magRndRe` → `magRe18`).
+- **2-Cycle/Bit Iterative Dividers & CORDIC:** [`FractionalRestoringDiv`](../fpga/core/dsp/FixedPointOps.scala#L236-L314) splits each restoring division bit into `SUB` (`trial - den` registered in `diffReg`) and `COMMIT` (sign-select `remReg`/`quotReg`), closing 37-bit division at `128+ MHz`. Stage 4's CORDIC similarly splits each of its 16 iterations into `sCordicShift` (register `x >> i`, `y >> i`, `atan(i)`) and `sCordicAdd` (add/sub update).
 - **Pre-Computed Negations & Biases:** Stage 4 pre-registers `±romR` and `±romComp` on Cycle 3 so Cycle 4 is a pure 4:1 quadrant MUX with zero negation carry. Stage 1 folds `+2^16` into `CsdMulInvSqrt2`'s `s1b1` leaf, and Stage 2 folds `+128` into `log2MulLo`, removing trailing rounding adders.
 
 ### 4.5 Technique 4: Control-Path Fanout & `CE`/`LSR` Pruning
@@ -393,7 +393,7 @@ On ECP5 and Cyclone IV, wide comparators feeding flip-flop Clock Enable (`CE`) o
 
 ### 4.6 Technique 5: Elastic Rate Matching & FWFT Skid Buffering
 
-In [`Stage6aFrameSerializer.scala`](../hw/spinal/core/Stage6aFrameSerializer.scala#L119-L163), `fifoMem` (`SdpBram`) has a **2-cycle read latency**, whereas AXI4-Stream (`m_axis_frame`) expects zero-bubble First-Word-Fall-Through (FWFT) semantics with arbitrary downstream `tready` stalls. Stage 6a solves this with a 4-entry `skidMem` and an in-flight credit counter:
+In [`Stage6aFrameSerializer.scala`](../fpga/core/core/Stage6aFrameSerializer.scala#L119-L163), `fifoMem` (`SdpBram`) has a **2-cycle read latency**, whereas AXI4-Stream (`m_axis_frame`) expects zero-bubble First-Word-Fall-Through (FWFT) semantics with arbitrary downstream `tready` stalls. Stage 6a solves this with a 4-entry `skidMem` and an in-flight credit counter:
 
 ```scala
 val skidCount  = (skidWrPtr - skidRdPtr).resize(3 bits)
@@ -409,19 +409,19 @@ Because `rdPipe1` + `rdPipe2` track every read already inside `SdpBram`, `canIss
 
 ### 5.1 bladeRF 1.0 x115 Shell & Zero-DSP 2× Half-Band DDC
 
-Outside the vendor-agnostic `AdsbRxCore` (Stage 6b), [`adsb_bladerf_x115_shell.v`](../targets/bladerf_x115/rtl/adsb_bladerf_x115_shell.v) adapts the core to the Cyclone IV E (`EP4CE115`) and LMS6002D RFIC across four clock domains (`lms_rx_clk`, `aclk = 128 MHz`, `nios_clk = 80 MHz`, `fx3_pclk = 100 MHz`), supporting three runtime modes (`RAW_IQ_PASSTHROUGH`, `ADSB_RF_LIVE`, and `ADSB_SIGMF_REPLAY`) controlled through a stock `libbladeRF` GPIO CSR mailbox.
+Outside the vendor-agnostic `AdsbRxCore` (Stage 6b), [`adsb_bladerf_x115_shell.v`](../fpga/boards/bladerf_x115/rtl/adsb_bladerf_x115_shell.v) adapts the core to the Cyclone IV E (`EP4CE115`) and LMS6002D RFIC across four clock domains (`lms_rx_clk`, `aclk = 128 MHz`, `nios_clk = 80 MHz`, `fx3_pclk = 100 MHz`), supporting three runtime modes (`RAW_IQ_PASSTHROUGH`, `ADSB_RF_LIVE`, and `ADSB_SIGMF_REPLAY`) controlled through a stock `libbladeRF` GPIO CSR mailbox.
 
-Because the LMS6002D lacks an internal digital decimation FIR, [`adsb_hb_ddc2x.v`](../targets/bladerf_x115/rtl/adsb_hb_ddc2x.v) runs in `lms_rx_clk` (`32 MHz` for `16 Msps`) using **0 DSPs**:
+Because the LMS6002D lacks an internal digital decimation FIR, [`adsb_hb_ddc2x.v`](../fpga/boards/bladerf_x115/rtl/adsb_hb_ddc2x.v) runs in `lms_rx_clk` (`32 MHz` for `16 Msps`) using **0 DSPs**:
 1. **Pre-mix gated 1-pole DC blocker** (`25-bit` `Q12.12` integrator, quiet gate `|I|+|Q| < 256`) so static ADC DC never aliases to the `±4 MHz` half-band Nyquist edge.
 2. **Zero-DSP complex rotator** (`0`, `+fs/4 = [1, +j, -1, -j]`, or `-fs/4 = [1, -j, -1, +j]`) shifting `±4 MHz` LO offsets to baseband via pure sign/swap muxing.
 3. **15-tap symmetric CSD half-band 2× decimator** (`h = [-11, 0, 52, 0, -162, 0, 633, 1024, 633, 0, -162, 0, 52, 0, -11] / 2048`, `>55 dB` stopband rejection, exact unit DC gain) followed by configurable `rf_lshift` (`0..4`, default `4` → `Q1.15`) and async-FIFO CDC into `AdsbRxCore`.
 
 ### 5.2 3-Tier Verification Pyramid vs. Python Golden Model
 
-Every DSP equation and fixed-point rounding rule originates in the bit-accurate Python/NumPy golden model (`sim/golden_model/stage0..6a`, `fixed_point.py`, `export.py`) and is verified against the SpinalHDL RTL across three tiers:
+Every DSP equation and fixed-point rounding rule originates in the bit-accurate Python/NumPy golden model (`sw/golden_model/stage0..6a`, `fixed_point.py`, `export.py`) and is verified against the SpinalHDL RTL across three tiers:
 
 | Tier | Toolchain & Location | What It Verifies |
 | :--- | :--- | :--- |
-| **Tier 1 (Unit)** | SpinalSim + ScalaTest + Verilator ([`hw/spinal/test/`](../hw/spinal/test/)) | Micro-unit bit-accuracy (`FixedPointOps`, `DspLeaves`, `RomGenerator`, Stages 0–3, exhaustive 6,328-syndrome + 100k-negative `Cuckoo2SlotCorrector`, and core smoke test). |
-| **Tier 2 (Directed System)** | `cocotb 2.x` + Verilator ([`sim/tests/rtl/cocotb_adsb_tb.py`](../sim/tests/rtl/cocotb_adsb_tb.py)) | Full `AdsbRxCore` + AXI4-Lite CSR driven at `CLK_DIV=16` against `AdsbRxGoldenModel` under AWGN, CW spurs, Mode-A/C, DME interference, and board shell multi-clock tests (`sim/tests/bladerf_x115/`). |
-| **Tier 3 (Full-Rate Soak)** | Non-tracing `-O3` C++ Verilator harness ([`sim/verilator_harness/adsb_verilator_sim.cpp`](../sim/verilator_harness/adsb_verilator_sim.cpp)) | High-speed Monte Carlo $E_b/N_0$ sensitivity sweeps, 1.0 s AWGN false-positive audits, and real 20 s Madrid 1090 MHz SigMF captures (with optional windowed FST tracing for debug). |
+| **Tier 1 (Unit)** | SpinalSim + ScalaTest + Verilator ([`fpga/core/test/`](../fpga/core/test/)) | Micro-unit bit-accuracy (`FixedPointOps`, `DspLeaves`, `RomGenerator`, Stages 0–3, exhaustive 6,328-syndrome + 100k-negative `Cuckoo2SlotCorrector`, and core smoke test). |
+| **Tier 2 (Directed System)** | `cocotb 2.x` + Verilator ([`tests/rtl/cocotb_adsb_tb.py`](../tests/rtl/cocotb_adsb_tb.py)) | Full `AdsbRxCore` + AXI4-Lite CSR driven at `CLK_DIV=16` against `AdsbRxGoldenModel` under AWGN, CW spurs, Mode-A/C, DME interference, and board shell multi-clock tests (`tests/bladerf_x115/`). |
+| **Tier 3 (Full-Rate Soak)** | Non-tracing `-O3` C++ Verilator harness ([`tests/verilator/adsb_verilator_sim.cpp`](../tests/verilator/adsb_verilator_sim.cpp)) | High-speed Monte Carlo $E_b/N_0$ sensitivity sweeps, 1.0 s AWGN false-positive audits, and real 20 s Madrid 1090 MHz SigMF captures (with optional windowed FST tracing for debug). |

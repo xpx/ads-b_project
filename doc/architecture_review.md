@@ -46,7 +46,7 @@ The multi-vendor FPGA architecture is **technically sound and ready for bit-accu
 | **Stage 5 CRC-24** | **2-slot Soft-Gated Cuckoo (`2×2K×54`, 6 BRAM36)** *(selectable trait w/ Dual-Lookup Soft Chase-2/3)* | Hard `2×8K×27` Cuckoo (12 BRAM36) or single-port Soft 1-bit ROM | 2-slot Cuckoo halves BRAM while keeping 1-cycle lookup (18.5 µs total Stage 4+5, zero backlog); soft gating cuts 2-bit FPR ~50×. Single-port 1-bit Chase takes 40 µs (>32 µs trigger period) without dual-porting. |
 | **2× vs. 1× FFT Spacing** | **Always keep 2× sub-bin spacing** | Drop to 1× to save 8 BRAM36 | 1× incurs **3.92 dB** worst-case scalloping loss (+3.01 dB over 2×) and breaks standard parabolic interpolation. |
 | **Zero-IF DC Mitigation** | **Stage 0 gated DC blocker + Stage 2 notch + +500 kHz LO offset** | Relying solely on 1090.5 MHz LO offset or AD936x BB DC tracker | +500 kHz still lies inside legal ICAO ±1 MHz carrier bounds, and AD936x active BB DC tracking notches out the residual carrier; combining both covers all Zero-IF SDRs cleanly. |
-| **Board Shell Tooling** | **Native Vivado Tcl / Qsys Tcl + minimal ECP5 Verilog shell** via FuseSoC + `./millw` | LiteX everywhere + committed `rtl/generated/` | LiteX fights ADI/PYNQ/Qsys SoC drivers and bloats the ECP5 CI canary; FuseSoC `spinal_gen.py` eliminates stale generated Verilog. |
+| **Board Shell Tooling** | **Native Vivado Tcl / Qsys Tcl + minimal ECP5 Verilog shell** via FuseSoC + `./millw` | LiteX everywhere + committed `build/rtl/` | LiteX fights ADI/PYNQ/Qsys SoC drivers and bloats the ECP5 CI canary; FuseSoC `spinal_gen.py` eliminates stale generated Verilog. |
 | **Universal Clock Target** | **`128 MHz` (`16× f_s`)** baseline | `160–200 MHz` mandatory | `128 MHz` closes reliably on `LFE5U-85F-6` (`nextpnr-ecp5`) and Cyclone IV C8 while leaving 104 cycles/hop FFT slack and 42% Stage 4+5 slack. |
 
 ---
@@ -57,7 +57,7 @@ All 12 cross-document discrepancies identified during the review have been resol
 
 - [x] **Sensitivity threshold & $C/N_0$ convention** aligned (`~63 dB·Hz` detection vs. `~66–70 dB·Hz` decode) across `adsb_receiver_research.md` and `tool_flow.md`.
 - [x] **DSP operand width** unified at `≤18`-bit signed across `fpga_architecture.md` and `tool_flow.md`.
-- [x] **Repository paths** (`hw/spinal/`, `.gitignore`'d `rtl/generated/`, `targets/fusesoc/generators/spinal_gen.py`, `sim/`) unified throughout `tool_flow.md`.
+- [x] **Repository paths** (`fpga/core/`, `.gitignore`'d `build/rtl/`, `fpga/fusesoc/generators/spinal_gen.py`, `sim/`) unified throughout `tool_flow.md`.
 - [x] **AntSDR E200/E310** added consistently to `adsb_receiver_research.md`, `fpga_architecture.md`, and `tool_flow.md` (with `XC7Z020` vs. `7010` clone warning).
 - [x] **ADALM-Pluto** corrected (no native 1GbE; requires Maia-SDR-style stripped TX-less ADI HDL + 8k/DDR3 ring at 128–160 MHz).
 - [x] **Airspy Mini** passband nuance (±50 kHz clean vs. slight edge roll-off at ICAO ±1 MHz) corrected.
@@ -72,7 +72,7 @@ All 12 cross-document discrepancies identified during the review have been resol
 
 ## 5. Remaining Open Risks (To Validate in Bit-True Modeling & Bring-Up)
 
-1. **ADC-Clipped Strong Bursts & Harmonic Spurs:** Verify in `sim/golden_model/` and `cocotb` that hard-clipped 12-bit nearby aircraft (`-3 dBFS` → clipped) do not trigger false detections in adjacent frequency bins or corrupt residual-carrier phase estimation when symmetric saturation is active.
+1. **ADC-Clipped Strong Bursts & Harmonic Spurs:** Verify in `sw/golden_model/` and `cocotb` that hard-clipped 12-bit nearby aircraft (`-3 dBFS` → clipped) do not trigger false detections in adjacent frequency bins or corrupt residual-carrier phase estimation when symmetric saturation is active.
 2. **Short Broadband DME / Mode-A/C Bursts:** A 12 µs DME pulse pair bypasses slow per-bin CW spur blanking. Evaluate adding a **temporal persistence filter** in Stage 2 (requiring a candidate peak to span $\ge 3\text{–}5$ consecutive 16 µs hops, since a true 112 µs ADS-B payload produces a ~13-hop triangular temporal ridge).
 3. **Intra-Message Phase Drift / Chirp on Legacy Transponders:** Benchmark on real USRP / AntSDR captures whether centered-896 single-phase extraction is sufficient for all real-world transponders or whether 2-half $(Z_1, Z_2)$ residual frequency polishing ($\widehat{\delta f} = \frac{1}{\pi T_{\text{msg}}}\arg(Z_2 Z_1^*)$) recovers additional marginal messages.
 4. **Soft-Magnitude Threshold ($T_{\text{soft}}$) Calibration:** Verify in Monte Carlo sweeps across $C/N_0 = 63\text{–}85\text{ dB}\cdot\text{Hz}$ that normalizing $T_{\text{soft}}$ against the candidate's own median $|m_i|$ (or residual carrier amplitude) delivers the full ~50× FPR reduction without rejecting true weak 2-bit-corrected frames.

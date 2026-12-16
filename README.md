@@ -28,7 +28,7 @@ uv run pytest -n auto -m "not montecarlo and not more1090"
 uv run pytest -v -s -m montecarlo
 
 # Export deterministic .hex ROM tables (2-slot Cuckoo & quarter-wave pre-twiddle)
-uv run python -m sim.golden_model.export --out-dir /tmp/adsb_hex
+uv run python -m sw.golden_model.export --out-dir /tmp/adsb_hex
 ```
 
 ## Quick Start (Step 2: SpinalHDL RTL Core & 3-Tier Verification)
@@ -37,17 +37,17 @@ Requires JDK 21, Verilator (`>= 5.054`), and `cocotb >= 2.0` (installed via `uv 
 
 ```bash
 # Tier 1: SpinalSim micro-unit & smoke tests (Scala + Verilator)
-cd hw/spinal && ./millw --no-server adsb.test
+cd fpga/core && ./millw --no-server adsb.test
 
-# Emit AdsbRxCore.v + deterministic .hex ROM tables into rtl/generated/
-cd hw/spinal && ./millw --no-server adsb.runMain adsb.core.AdsbRxCoreGen --out-dir ../../rtl/generated
+# Emit AdsbRxCore.v + deterministic .hex ROM tables into build/rtl/
+cd fpga/core && ./millw --no-server adsb.runMain adsb.core.AdsbRxCoreGen --out-dir ../../build/rtl
 
 # Tier 2: cocotb 2.x + Verilator directed system tests (vs Python golden model)
-uv run pytest -v -s -m rtl sim/tests/rtl/test_rtl_directed.py
+uv run pytest -v -s -m rtl tests/rtl/test_rtl_directed.py
 
 # Tier 3: Non-tracing -O3 C++ Verilator harness (Monte Carlo, 1.0s AWGN & 20s Madrid SigMF)
-make -C sim/verilator_harness release
-uv run pytest -v -s -m rtl_montecarlo sim/tests/rtl/test_rtl_montecarlo_and_sigmf.py
+make -C tests/verilator release
+uv run pytest -v -s -m rtl_montecarlo tests/rtl/test_rtl_montecarlo_and_sigmf.py
 ```
 
 ## Quick Start (Step 3: Dockerized FuseSoC & Lattice ECP5 128 MHz Portability Canary)
@@ -63,10 +63,10 @@ Build the pinned toolchain container (OSS CAD Suite `2026-12-12`, JDK 21 + pre-w
 ./docker/run.sh fusesoc --config fusesoc.conf run --target=lint adsb:boards:ulx3s_85f:0.1.0
 
 # End-to-end Lattice ECP5 (LFE5U-85F-6BG381C, 128 MHz) canary + resource/timing gate + RTL tarball
-./docker/run.sh python targets/fusesoc/run_ecp5_canary.py --package-rtl build/adsb_core_rtl.tar.gz
+./docker/run.sh python fpga/fusesoc/run_ecp5_canary.py --package-rtl build/adsb_core_rtl.tar.gz
 
 # Step 3 FuseSoC generator and canary checker unit tests
-./docker/run.sh pytest -v sim/tests/unit/test_fusesoc_and_canary.py
+./docker/run.sh pytest -v tests/unit/test_fusesoc_and_canary.py
 ```
 
 ## Quick Start (Step 4: Nuand bladeRF 1.0 x115 Deployment & Host CLI)
@@ -79,12 +79,12 @@ Requires Quartus Prime Lite 22.1std installers placed under `tools/` (built into
 
 # Strict Verilator lint, multi-clock cocotb shell verification, and host unit tests
 uv run fusesoc --config fusesoc.conf run --target=lint adsb:boards:bladerf_x115:0.1.0
-uv run pytest -v -s -m rtl sim/tests/bladerf_x115/test_bladerf_shell_rtl.py
-uv run pytest -v sim/tests/bladerf_x115/test_bladerf_host.py
+uv run pytest -v -s -m rtl tests/bladerf_x115/test_bladerf_shell_rtl.py
+uv run pytest -v tests/bladerf_x115/test_bladerf_host.py
 
 # Build the bladeRF 1.0 x115 bitstream (build/bladerf_x115/out/adsb_more1090x115.rbf) and check reports
-./targets/bladerf_x115/build_bladerf_x115.sh --docker
-uv run python targets/bladerf_x115/check_quartus_reports.py build/bladerf_x115/out/
+./fpga/boards/bladerf_x115/build_bladerf_x115.sh --docker
+uv run python fpga/boards/bladerf_x115/check_quartus_reports.py build/bladerf_x115/out/
 
 # Host CLI (adsb-bladerf): auto-loads bundled FPGA bitstream if needed; see doc/bladerf_cli_guide.md#quick-start-live-rf--csv-logging--tar1090
 source .venv/bin/activate
@@ -95,8 +95,8 @@ adsb-bladerf ctl snapshot --out logs/snap --plot logs/snap.png
 adsb-bladerf selftest
 adsb-bladerf rf-verify --lo-profile +4m --gain 60 --seconds 3.0 --max-sigmf-mb 100 \
   --record-sigmf logs/rf_verify --plot logs/rf_verify.png --csv logs/rf_verify.csv --quiet
-adsb-bladerf sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
-  --disable-dc-notch --compare-jsonl sim/datasets/madrid_1090/madrid_cuckoo_v1.jsonl --quiet
+adsb-bladerf sigmf tests/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigmf-meta \
+  --disable-dc-notch --compare-jsonl tests/datasets/madrid_1090/madrid_cuckoo_v1.jsonl --quiet
 
 # Live ADS-B map (Dockerized readsb + tar1090 bound on 0.0.0.0:8080, default 57.0086/9.9350, fed from Beast TCP :30005)
 ./docker/run_tar1090.sh start
@@ -107,13 +107,22 @@ adsb-bladerf sigmf sim/datasets/madrid_1090/ADS-B_8Msps_2026-08-27T08:36:39.sigm
 
 ```text
 ads-b_project/
-├── hw/spinal/             # Step 2: SpinalHDL RTL (core/, dsp/, cdc/)
-├── rtl/generated/         # .gitignore'd build output (FuseSoC spinal_gen.py)
-├── targets/               # FuseSoC manifests & per-board vendor shells (ulx3s_85f, bladerf_x115)
-├── host/bladerf_adsb/     # Step 4: Host PC libbladeRF CLI, SigMF streamer & Beast/AVR TCP
-├── sim/
-│   ├── golden_model/      # Step 1: Bit-accurate Python/NumPy fixed-point model
-│   ├── tests/             # pytest unit, directed, Monte Carlo, and bladeRF shell/host suites
-│   └── verilator_harness/ # Step 2/3: Non-tracing -O3 C++ Verilator harness
-└── doc/                   # Research, architecture, tool flow, and design log
+├── fpga/
+│   ├── core/              # Step 2: SpinalHDL RTL (core/, dsp/, test/)
+│   ├── fusesoc/           # Step 3: FuseSoC CAPI2 manifests, spinal_gen.py & ECP5 canary tools
+│   └── boards/            # Per-board vendor shells (ulx3s_85f/, bladerf_x115/)
+├── sw/
+│   ├── bladerf_adsb/      # Step 4: Host PC libbladeRF CLI, SigMF streamer, Beast/AVR & plotters
+│   ├── golden_model/      # Step 1: Bit-accurate Python/NumPy fixed-point DSP model
+│   └── plot_ebn0_curves.py
+├── tests/
+│   ├── unit/              # Fast unit & FuseSoC generator/canary tests
+│   ├── directed/          # End-to-end directed DSP verification tests
+│   ├── montecarlo/        # Sensitivity curve & AWGN false-positive sweeps
+│   ├── rtl/               # Tier 2 cocotb + Tier 3 C++ Verilator RTL suites
+│   ├── bladerf_x115/      # Multi-clock bladeRF shell RTL + host runtime tests
+│   └── verilator/         # Non-tracing -O3 C++ Verilator harness
+├── docker/                # Pinned FPGA toolchains (OSS CAD Suite, Quartus Lite) & tar1090
+├── doc/                   # Research, architecture, guides, reports, figures & ideas
+└── build/                 # (.gitignore'd) Generated RTL (build/rtl/) & FPGA build outputs
 ```

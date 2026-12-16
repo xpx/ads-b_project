@@ -1,5 +1,5 @@
-# Generated RTL (populated by FuseSoC spinal_gen.py; never committed)
-rtl/generated/
+# Generated RTL & build artifacts (never committed)
+build/
 
 # Python / uv
 .venv/
@@ -20,11 +20,16 @@ out/
 .bloop/
 simWorkspace/
 
-# Simulation waveforms & generated datasets
+# Simulation waveforms, Verilator builds & generated datasets
 *.fst
 *.vcd
 *.ghw
-sim/datasets/
+tests/datasets/
+tests/verilator/build/
+
+# Live RF capture logs & temporary scratch
+logs/
+tmp/
 
 # Vendor FPGA tool artifacts & local installers (Vivado / Quartus / Libero / FuseSoC)
 tools/
